@@ -748,10 +748,14 @@ func zeroAlertMessage(_ template: String, _ apps: [PlayingApp],
 //   什么都没在放时不报）。12:01 那场是「回调照常、数据全零」，录到第 19 分钟才坏。
 // - 忽略名单（zero_alert_ignore）：有的 App 一直开着输出流、放的却是静音（实测 Amazon
 //   WorkSpaces），不排除就会每次提前开录都误报。名单里的进程不算「有声音在放」，日志照记。
+// - 试录也静音（StaleProbe 另起的新 tap 同样听不到）时推迟到 alertAfterSilentProbeSec 秒：
+//   多半是冷场。飞书不说话时放的就是纯零，11-28 一场 3 小时 48 分的会按 20 秒报了 19 次、
+//   全是误报（最长冷场 117 秒）；所有 tap 一起坏（如授权失效）仍会在 3 分钟内报。
 // 不碰音频设备，test/zero-guard-selftest.sh 用合成的逐秒序列验它。
 final class ZeroGuard {
     static let spanMinSec = 3
     static let alertPlayingSec = 20
+    static let alertAfterSilentProbeSec = 180
 
     struct Tick {
         let cb: Bool          // 这一秒 tap 有没有回调
@@ -767,6 +771,7 @@ final class ZeroGuard {
     private var zeroRun = 0, playingSec = 0, cbSec = 0
     private var startWall = Date(), startRel = 0.0
     private var inSpan = false, alerted = false
+    private var silentProbe = false   // 本零段里试录过、新 tap 也没听到
     private var apps: [PlayingApp] = [], ignoredApps: [PlayingApp] = []
     private let fmt: DateFormatter = {
         let f = DateFormatter()
@@ -785,12 +790,12 @@ final class ZeroGuard {
     func feed(_ t: Tick) {
         guard !t.nonzero else {
             if inSpan { end(wall: t.wall.addingTimeInterval(-1), rel: t.rel - 1, note: "") }
-            zeroRun = 0; inSpan = false; alerted = false
+            zeroRun = 0; inSpan = false; alerted = false; silentProbe = false
             return
         }
         if zeroRun == 0 {
             startWall = t.wall.addingTimeInterval(-1); startRel = t.rel - 1
-            playingSec = 0; cbSec = 0; apps = []; ignoredApps = []
+            playingSec = 0; cbSec = 0; apps = []; ignoredApps = []; silentProbe = false
         }
         zeroRun += 1
         if t.cb { cbSec += 1 }
@@ -803,12 +808,17 @@ final class ZeroGuard {
             inSpan = true
             log("TAP_ZERO_START \(at(startWall, startRel)) cb=\(cbSec > 0 ? "yes" : "no")")
         }
-        if inSpan && !alerted && playingSec >= Self.alertPlayingSec {
+        let need = silentProbe ? Self.alertAfterSilentProbeSec : Self.alertPlayingSec
+        if inSpan && !alerted && playingSec >= need {
             alerted = true
-            log("TAP_ZERO_ALERT \(at(t.wall, t.rel)) playing=\(playingSec)s apps=\(Self.list(apps))\(ignoredPart)")
+            log("TAP_ZERO_ALERT \(at(t.wall, t.rel)) playing=\(playingSec)s apps=\(Self.list(apps))\(ignoredPart)"
+                + (silentProbe ? " probe=silent" : ""))
             alert(apps)
         }
     }
+
+    // 本零段里试录的新 tap 也没听到：报警推迟到 alertAfterSilentProbeSec
+    func probeHeardNothing() { if zeroRun > 0 { silentProbe = true } }
 
     // 进程退出时补记还没结束的零段
     func finish(wall: Date, rel: Double) {
@@ -1463,6 +1473,7 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
             }
         case .silent:
             dropProbe()
+            zeroGuard.probeHeardNothing()
             fputs("TAP_STALE_PROBE_SILENT \(at) probe heard nothing either\n", stderr)
         case .mainResumed:
             dropProbe()
@@ -1851,6 +1862,31 @@ func runSelftestZeroGuard() -> Never {
         check(PlayingApp(id: "afplay", name: nil).display() == "afplay"
               && PlayingApp(id: "x", name: "x").display() == "x", "没有显示名、或显示名和 id 一样时只写 id")
     }
+    do {  // 试录也静音（冷场）→ 报警推迟到零段第 180 秒，报警行带 probe=silent
+        var lines: [String] = [], alerts: [Int] = []
+        var sec = 0
+        let g = ZeroGuard(log: { lines.append($0) }, alert: { _ in alerts.append(sec) })
+        for s in 1...200 {
+            sec = s
+            g.feed(ZeroGuard.Tick(cb: true, nonzero: false, playing: [teams],
+                                  wall: t0.addingTimeInterval(Double(s)), rel: Double(s)))
+            if s == 11 { g.probeHeardNothing() }
+        }
+        check(alerts == [180] && lines.contains { $0.hasPrefix("TAP_ZERO_ALERT") && $0.hasSuffix("probe=silent") },
+              "试录也静音：第 20 秒不报、推迟到第 180 秒报，报警行带 probe=silent（实际 \(alerts)）")
+    }
+    do {  // 推迟只管当前这一段：恢复后的下一段没试录过，照常第 20 秒报
+        var alerts: [Int] = []
+        var sec = 0
+        let g = ZeroGuard(log: { _ in }, alert: { _ in alerts.append(sec) })
+        for s in 1...60 {
+            sec = s
+            g.feed(ZeroGuard.Tick(cb: true, nonzero: s == 30, playing: s == 30 ? [] : [teams],
+                                  wall: t0.addingTimeInterval(Double(s)), rel: Double(s)))
+            if s == 11 { g.probeHeardNothing() }
+        }
+        check(alerts == [50], "试录静音的推迟不带到下一段：下一段第 20 秒照常报（实际 \(alerts)）")
+    }
     do {  // 到停止录音时还在交零 → 退出时补记结束行
         let r = run(Array(repeating: broken, count: 25), finishAt: 26)
         check(r.lines.last?.hasPrefix("TAP_ZERO_END at 2026-11-18 12:01:33 (+26s) dur=26s") == true
@@ -1948,8 +1984,10 @@ func runSelftestStaleProbe() -> Never {
             if !main { zeroSecs += 1 }
             g.feed(ZeroGuard.Tick(cb: true, nonzero: main, playing: main ? [] : [teams],
                                   wall: Date(timeIntervalSince1970: Double(s)), rel: Double(s)))
-            if p.tick(cb: true, mainNonzero: main, playing: true, probeHeard: newWorks) == .swap {
-                swaps.append(s); tapWorks = true
+            switch p.tick(cb: true, mainNonzero: main, playing: true, probeHeard: newWorks) {
+            case .swap: swaps.append(s); tapWorks = true
+            case .silent: g.probeHeardNothing()
+            default: break
             }
         }
         return (swaps, alerts, zeroSecs)
@@ -1959,8 +1997,8 @@ func runSelftestStaleProbe() -> Never {
         check(r.swaps == [31] && r.alerts.isEmpty && r.zeroSecs == 9,
               "11-28 重演：第 31 秒换新，只丢 9 秒、不弹报警（实际 swaps=\(r.swaps) alerts=\(r.alerts) zero=\(r.zeroSecs)s）")
         let b = world(newWorks: false, seconds: 600)
-        check(b.swaps.isEmpty && b.alerts == [42],
-              "换了也没用（新 tap 也交零）：不换、零段第 20 秒照样报警（实际 swaps=\(b.swaps) alerts=\(b.alerts)）")
+        check(b.swaps.isEmpty && b.alerts == [202],
+              "换了也没用（新 tap 也交零）：不换，试录静音后推迟到零段第 180 秒报警（实际 swaps=\(b.swaps) alerts=\(b.alerts)）")
     }
     print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
     exit(failures == 0 ? 0 : 1)
