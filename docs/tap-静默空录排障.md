@@ -89,3 +89,57 @@ _tap_audio_flowing() {
 - **进程存活 ≠ 在工作。** 健康检查要验业务信号（有没有真数据），而非仅验进程 PID。
 - **波形/电平有独立数据源，可能误导排障。** mic 电平和喂编码器的 PCM 是两条路径，一条正常不代表另一条正常。
 - **`ffmpeg.log` 的 `time=` 是「解码器真收到数据」的可靠信号**，比输出文件字节数可靠（1.x 的 `empty_moov` 下录制中文件恒为 32 字节；2.0 起每 10 秒长一次，开录头 10 秒内仍可能只有几百字节）。
+
+---
+
+# 续：tap 中途僵死——回调照常、数据全零（2026-11-28）
+
+分支：`fix/tap-stale-swap`
+涉及文件：`src/audio-tap.swift`（`StaleProbe`、`TapCapture` 的试录模式、看门狗）
+
+## 现象
+
+飞书会议开录 9 分钟后，用户收到「录音可能漏了：Feishu（com.electron.lark.iron）在放声音，录到的却是静音」的通知。耳机里明明听得到别人说话。
+
+## 证据链
+
+| 时刻 | 来源 | 内容 |
+|---|---|---|
+| 17:14:17 | tap.log | 开录；`TAP_FIRST_DATA after 4915 ms`（开头 5 秒没东西在放） |
+| 17:14:24–42 | tap.log | tap 正常出数据（录到了飞书的入会提示音） |
+| 17:14:41.58 | coreaudiod | `BuiltInHeadphoneOutputDevice PerformStopIO`、`HALS_OverloadMessage`，紧接着飞书音频进程（Lark Helper，pid 73391）`Setting Process Input Mute To: off`、起 `BuiltInHeadphoneInputDevice`，17:14:42.23 耳机输出 IO 重新 `StartIO` |
+| 17:14:42 起 | tap.log | `TAP_ZERO_START ... cb=yes`，20 秒后 `TAP_ZERO_ALERT`；一直到 stop：`dur=639s playing=639s cb=639s`——639 秒每秒都有回调、每秒都有飞书在放、数据全零 |
+| 17:24:33 | 手动 | 同时另起一个 `audio-tap tap-start --duration 6`：立刻出数据，峰值 0.47，录得到飞书。这一刻 coreaudiod 没有任何耳机 IO 停启——多建一个 tap 不打扰正在放的声音 |
+| 17:25 | 用户重开录 | 新的一场 151 ms 出数据，正常 |
+
+**根因：** 系统把输出设备的 IO 停掉又重启了一次（这次是飞书开麦触发的），已经建好的 tap 从此失效：aggregate 的回调照常跑、交出的全是零，且不会自己恢复；同一时刻新建的 tap 是好的。
+
+**为什么两道防线都没接住：**
+- 看门狗（上一节的修复）只管「完全没回调」，这次回调一直在；
+- 静音报警（ZeroGuard）只弹通知，不动 tap。
+
+## 为什么不一见全零就重建
+
+- 会议 App 不说话时放的本来就是纯零。历史上飞书的会，每场都有几十段 3–18 秒「飞书在放、tap 全零」的零段，全是正常的说话间隙。
+- 默认输出切换后，重建的 tap 录不到固定往原设备放音的 App（见 `runTapStart` 里「tap 不跟随默认输出重建」的注释）。盲目重建可能把好的换成坏的。
+
+## 修复：先试录验证，再换新
+
+`StaleProbe`（只做判断、可单测）+ 看门狗里的设备操作：
+
+1. 零段里「有回调、有名单外的 App 在放」累计 8 秒，另起一个**试录 tap**（`TapCapture(standby: true)`）：只量峰值，不写 ring、不碰电平表和零段计数。
+2. 每秒比一次：同一秒里**试录听到了、旧 tap 还是零** → 旧 tap 僵死。先拆旧 tap、再让试录转正（`goLive()`，挂上 resampler 开始写 ring），录音不断。日志 `TAP_STALE_SWAP`。
+3. 试录听 3 秒也是零 → 真没声音，拆掉（`TAP_STALE_PROBE_SILENT`）。同一零段里下次隔 15 秒、再往后每 30 秒。
+4. 试录期间旧 tap 自己出了数据 → 拆掉试录、不换（`TAP_STALE_PROBE_CANCEL`）。
+5. 一出现非零样本，节奏从头算；看门狗另外重建 tap 时，试录一并拆掉。
+6. 静音报警照旧：换了还是零，零段第 20 秒照样弹通知。
+7. 退出时记 `TAP_STALE_SUMMARY probes=N swaps=M`，方便统计正常会议里试录了几次、有没有误换。
+
+结果：同样的事再发生，最多丢约 10 秒（第 8 秒起试录，下一秒换新）。最坏情况是僵死碰上长时间静音，丢不到 40 秒。
+
+故障注入随之调整：`MEETAP_TAP_FAULT_ZERO_AFTER` 只作用于开录时建的第一个 tap，模拟「旧的坏、新的好」；`MEETAP_TAP_FAULT_ZERO_ALL=1` 让试录、重建的 tap 也交零，模拟「换了也没用」。
+
+## 验证
+
+- `test/zero-guard-selftest.sh`：不碰设备，合成序列验 `StaleProbe` 的各条判断，连同 ZeroGuard 重演 11-28。
+

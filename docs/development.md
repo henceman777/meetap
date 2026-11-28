@@ -50,4 +50,5 @@ config.default                # 首次运行时拷到 ~/.config/meetap/config �
 | `MEETAP_HAL_PLUGIN_DIRS` | 检查 BlackHole 驱动时看的目录 |
 | `MEETAP_CAL_LLM_TIMEOUT` | 认日历那次模型调用的上限（默认 30 秒） |
 | `MEETAP_RETRY_LIMIT_SEC` | 凭证、网络断了时每一步最多等多久（默认 900 秒），间隔按比例跟着缩 |
-| `MEETAP_TAP_FAULT_ZERO_AFTER` / `MEETAP_TAP_FAULT_ZERO_FOR` | 让 audio-tap 故意交出全零数据，测静音报警 |
+| `MEETAP_TAP_FAULT_ZERO_AFTER` / `MEETAP_TAP_FAULT_ZERO_FOR` | 让开录时建的第一个 tap 故意交出全零数据（回调照常），测零段日志和僵死 tap 换新 |
+| `MEETAP_TAP_FAULT_ZERO_ALL=1` | 配合上一条：之后新建的 tap（试录、重建）也一律交零，测「换了也没用」时静音报警照响 |
