@@ -95,63 +95,117 @@ _tap_audio_flowing() {
 # 续：tap 中途僵死——回调照常、数据全零（2026-11-28）
 
 分支：`fix/tap-stale-swap`
-涉及文件：`src/audio-tap.swift`（`StaleProbe`、`TapCapture` 的试录模式、看门狗）
+涉及文件：`src/audio-tap.swift`（`StaleProbe`、`TapCapture` 的试录模式、麦克风断流重开、`captureEvidence`、看门狗）；`src/meetap`（`--evidence-dir`）
 
 ## 现象
 
 飞书会议开录 9 分钟后，用户收到「录音可能漏了：Feishu（com.electron.lark.iron）在放声音，录到的却是静音」的通知。耳机里明明听得到别人说话。
 
-## 证据链
+## 证据链（精确到秒）
 
 | 时刻 | 来源 | 内容 |
 |---|---|---|
-| 17:14:17 | tap.log | 开录；`TAP_FIRST_DATA after 4915 ms`（开头 5 秒没东西在放） |
-| 17:14:24–42 | tap.log | tap 正常出数据（录到了飞书的入会提示音） |
-| 17:14:41.58 | coreaudiod | `BuiltInHeadphoneOutputDevice PerformStopIO`、`HALS_OverloadMessage`，紧接着飞书音频进程（Lark Helper，pid 73391）`Setting Process Input Mute To: off`、起 `BuiltInHeadphoneInputDevice`，17:14:42.23 耳机输出 IO 重新 `StartIO` |
-| 17:14:42 起 | tap.log | `TAP_ZERO_START ... cb=yes`，20 秒后 `TAP_ZERO_ALERT`；一直到 stop：`dur=639s playing=639s cb=639s`——639 秒每秒都有回调、每秒都有飞书在放、数据全零 |
-| 17:24:33 | 手动 | 同时另起一个 `audio-tap tap-start --duration 6`：立刻出数据，峰值 0.47，录得到飞书。这一刻 coreaudiod 没有任何耳机 IO 停启——多建一个 tap 不打扰正在放的声音 |
-| 17:25 | 用户重开录 | 新的一场 151 ms 出数据，正常 |
+| 17:14:19.5 | 系统日志 | audio-tap 启动、开麦；此时没有任何进程在放音（WorkSpaces 没开），tap 等 writer（`cb=no`） |
+| 17:14:24.38 | 飞书音频进程 Lark Helper (Iron) 73391 | 在耳机（设备 103）上建输出单元 0xa、开始放入会提示音；coreaudiod `Starting tap after waiting for writers`，tap 正常出数据 |
+| 17:14:41.56 | 同上 | 销毁输出单元 0xa；耳机上已没有别的客户端，耳机 IO 上下文 5978 整个停掉（`IOWorkLoopDeinit`），伴随 `HALS_OverloadMessage` |
+| 17:14:41.77 / 42.24 | 同上 | `Setting Process Input Mute To: off`；麦克风（设备 110）的 mute 控件写 0 |
+| 17:14:42.10–42.42 | 同上 | 开麦：输入单元建了拆、拆了建 |
+| 17:14:42.16–42.23 | 同上 | 在耳机上新建输出单元 0xc、开始放会议声音；同一个上下文 5978 重新 `IOWorkLoopInit`，又一次过载 |
+| 17:14:42 起 | tap.log | `TAP_ZERO_START ... cb=yes`；到 stop 为止 `dur=639s playing=639s cb=639s`——每秒都有回调、每秒都有飞书在放、数据全零，不自己恢复 |
+| 同期 | coreaudiod | `HALS_MultiTap` 没有任何注销、重启记录；我们进程里也没有 PauseIO/ResumeIO |
+| 17:24:33 | 手动 | 另起一个新 tap：立刻录到飞书（峰值 0.47）；多建 tap 不让耳机 IO 停启 |
 
-**根因：** 系统把输出设备的 IO 停掉又重启了一次（这次是飞书开麦触发的），已经建好的 tap 从此失效：aggregate 的回调照常跑、交出的全是零，且不会自己恢复；同一时刻新建的 tap 是好的。
+## 根因：没能确定（触发时刻确定，内部机制在 coreaudiod 里）
 
-**为什么两道防线都没接住：**
-- 看门狗（上一节的修复）只管「完全没回调」，这次回调一直在；
-- 静音报警（ZeroGuard）只弹通知，不动 tap。
+逐个复现了上面每一个动作，tap 都没坏：
+
+| 实验 | 模拟的条件 | 旧 tap |
+|---|---|---|
+| 抢麦（vpio-client） | 回声消除配置让耳机 IO 停启 4 次、48 次 | 没事 |
+| E1 | 设备 IO 拆掉，再由另一个进程新建 | 没事 |
+| E2 | 同一进程拆掉输出单元再新建，复用同一个 IO 上下文 | 没事 |
+| E3 | 全系统 writer 归零后再出现（排除 WorkSpaces） | 没事 |
+| E4 | tap 进程开着麦，照飞书的顺序开麦 | 没事 |
+| E5 | 停启前后都制造 IO 过载 | 没事 |
+| E6 | 照飞书的时间点设 Process Input Mute（off）、麦克风 mute | 没事 |
+| E7 | 新进程把 Process Input Mute 设成 on | 没事 |
+| 真飞书 ×3（11-29） | 先开录、后入会，入会—离会—重进 | 没事 |
+
+同一场 3 小时 48 分的会里，飞书的输出上下文 5978 还停启过 2 次（19:30:49、19:30:53）、出过 4 回过载，tap 都没坏。所以单个诱因都不充分，像是几个条件凑在一起的竞态，或者飞书做了日志里没记的事。频率大约 40 多场一次。
+
+两条防线为什么没接住：看门狗只管「完全没回调」，这次回调一直在；静音报警只弹通知，不动 tap。
+
+## 同类问题：飞书会议进程一起来，麦克风断流（2026-11-29 复现）
+
+| 时刻 | 内容 |
+|---|---|
+| 16:23:27 | 用户开录（正式版），麦克风正常 |
+| 16:23:46.164 | 飞书新起的会议进程 Lark Helper (Iron) 15174 `Setting Process Input Mute To: on` |
+| 16:23:46.687 | 本进程 `HALC_IOContext_PauseIO(9920)`（麦克风）、`ending the transport, stopping the io thread`；随后 Pause/Resume 交替几轮，tap 的上下文 9919 也被暂停、恢复 |
+| 16:23:48 起 | `MIC_STALLED`：麦克风传输线程没再跑起来 |
+| 16:31:01 | 用户入会，飞书又一次触发 Pause/Resume，麦克风才恢复（`MIC_RESUMED`）——断了 7 分 15 秒 |
+
+41 场历史录音里这是第一次。E7 同样没能合成复现。tap 在那一轮里恢复了，但它和 11-28 的僵死很像：都是会议 App 起停时系统动了本进程的 IO，有一路没能恢复。
 
 ## 为什么不一见全零就重建
 
 - 会议 App 不说话时放的本来就是纯零。历史上飞书的会，每场都有几十段 3–18 秒「飞书在放、tap 全零」的零段，全是正常的说话间隙。
 - 默认输出切换后，重建的 tap 录不到固定往原设备放音的 App（见 `runTapStart` 里「tap 不跟随默认输出重建」的注释）。盲目重建可能把好的换成坏的。
 
-## 修复：先试录验证，再换新
+## 修复：不依赖根因的兜底 + 出事自动留证
 
-`StaleProbe`（只做判断、可单测）+ 看门狗里的设备操作：
+### tap：常驻试录，听到就换新（`StaleProbe`）
 
 1. 零段里「有回调、有名单外的 App 在放」累计 8 秒，另起一个**试录 tap**（`TapCapture(standby: true)`）：只量峰值，不写 ring、不碰电平表和零段计数。
-2. 每秒比一次：同一秒里**试录听到了、旧 tap 还是零** → 旧 tap 僵死。先拆旧 tap、再让试录转正（`goLive()`，挂上 resampler 开始写 ring），录音不断。日志 `TAP_STALE_SWAP`。
-3. 试录听 3 秒也是零 → 真没声音，拆掉（`TAP_STALE_PROBE_SILENT`）。同一零段里下次隔 15 秒、再往后每 30 秒。
-4. 试录期间旧 tap 自己出了数据 → 拆掉试录、不换（`TAP_STALE_PROBE_CANCEL`）。
-5. 一出现非零样本，节奏从头算；看门狗另外重建 tap 时，试录一并拆掉。
-6. 静音报警：试录建不起来、还没试录，照旧零段第 20 秒弹；试录也静音，推迟到零段第 180 秒（报警行带 `probe=silent`）。依据是 11-28 下午那场 3 小时 48 分的飞书会：按 20 秒报了 19 次，19 段全都自己恢复、没有一次重建，全是冷场误报；冷场 ≥ 20 秒 19 段、≥ 60 秒 2 段、最长 117 秒。所有 tap 一起坏（如授权失效）仍在 3 分钟内报。
-7. 退出时记 `TAP_STALE_SUMMARY probes=N swaps=M`，方便统计正常会议里试录了几次、有没有误换。
+2. 试录**一直挂着**。每秒比一次：同一秒里**试录听到了、旧 tap 还是零** → 旧 tap 僵死。先拆旧 tap、再让试录转正（`goLive()`），录音不断。日志 `TAP_STALE_SWAP`。
+3. 试录听满 3 秒还是零：多半是冷场，只告诉静音报警推迟（`TAP_STALE_PROBE_SILENT`），试录不拆。
+4. 每 30 秒把试录换一个新的，防试录自己也碰上同样的事；连续 10 秒没有名单外的 App 在放，拆掉试录（`TAP_STALE_PROBE_IDLE`）。
+5. 旧 tap 自己出了数据 → 拆掉试录（`TAP_STALE_PROBE_CANCEL`），从头算；看门狗另外重建 tap 时，试录一并拆掉。
+6. 静音报警：还没试录、试录建不起来，照旧零段第 20 秒弹；试录也静音，推迟到零段第 180 秒（报警行带 `probe=silent`）。依据是 11-28 下午那场 3 小时 48 分的飞书会：按 20 秒报了 19 次，19 段全都自己恢复，全是冷场误报（≥ 20 秒 19 段、≥ 60 秒 2 段、最长 117 秒）。所有 tap 一起坏（如授权失效）仍在 3 分钟内报。
+7. 退出时记 `TAP_STALE_SUMMARY probes=N refreshes=R swaps=M`。
 
-结果：同样的事再发生，最多丢约 10 秒（第 8 秒起试录，下一秒换新）。最坏情况是僵死碰上长时间静音，丢不到 40 秒。
+为什么常驻：第一版「零 8 秒起试录、听 3 秒就拆、之后隔 15/30 秒再试」在一直有人说话时没问题，但真实会议是轮流发言、中间有冷场。真机场景测试（8 秒发言和 3–130 秒冷场交替）里，第一版在「发言中途僵死」丢了 42.9 秒发言、「冷场开头僵死」到结束都没换回来——试录总落在冷场里。常驻后按同样的序列推演，分别只丢 5 秒、1 秒。
 
-故障注入随之调整：`MEETAP_TAP_FAULT_ZERO_AFTER` 只作用于开录时建的第一个 tap，模拟「旧的坏、新的好」；`MEETAP_TAP_FAULT_ZERO_ALL=1` 让试录、重建的 tap 也交零，模拟「换了也没用」。
+### 麦克风：断流超过 2 秒就重开
+
+`MIC_STALLED` 之后立刻在进程内重开麦克风（`MIC_RESTART`），没恢复就隔 3、6、12 秒……最长 30 秒再试，恢复记 `MIC_RESUMED`。
+
+### 出事自动留证（`--evidence-dir`，meetap 传会话的 `.meetap/`）
+
+tap 僵死换新、麦克风断流、静音报警、tap 重建时，写一份 `.meetap/evidence-<时刻>-<事件>.log`：当时所有带音频 IO 的进程（pid、输入/输出、bundle ID），加上前 3 分钟 coreaudiod、本进程和这些进程的系统日志。每 60 秒最多一份、每场最多 6 份，`log show` 在后台跑。下次再出现，靠这份现场定根因。想看 tap 内部细节，可以事先打开 CoreAudio 调试日志：`sudo log config --subsystem com.apple.coreaudio --mode "level:debug,persist:debug"`（日志量会变大）。
+
+### 故障注入
+
+- `MEETAP_TAP_FAULT_ZERO_AFTER=N`：只作用于开录时建的第一个 tap，模拟「旧的坏、新的好」；`MEETAP_TAP_FAULT_ZERO_ALL=1` 让试录、重建的 tap 也交零，模拟「换了也没用」。
+- `MEETAP_MIC_FAULT_STALL_AFTER=N`：开录第 N 秒起第一个麦克风实例不再交数据，模拟传输停了。
 
 ## 验证
 
-- `test/zero-guard-selftest.sh`：不碰设备，合成序列验 `StaleProbe` 的各条判断，连同 ZeroGuard 重演 11-28。
-- `test/tap-stale-test.sh [--vpio]`：真机，放轻音，main 上的旧二进制和新二进制在同样的故障注入下对比；`--vpio` 用 `test/vpio-client.swift` 在录音途中抢麦，复现真实触发。
+- `test/zero-guard-selftest.sh`：不碰设备，合成序列验 `StaleProbe`、ZeroGuard 的各条判断，连同 ZeroGuard 重演 11-28 和「8 秒发言与冷场交替」的会议。
+- `test/tap-stale-test.sh [--vpio]`：真机，放轻音，main 上的旧二进制和新二进制在同样的故障注入下对比；用例 M 验麦克风断流重开；`--vpio` 在录音途中抢麦。
+- `test/tap-real-scenarios.sh`：真机端到端（meetap → audio-tap → ffmpeg → m4a），放「会议」音频，按 100ms 一格和原片比对丢了几秒。
 
-11-28 真机结果（MacBook，外接耳机口）：
+11-29 真机结果（MacBook，外接耳机口，测试版 `fix/tap-stale-swap`）：
+
+`test/tap-stale-test.sh`：9 过 / 0 不过
 
 | 用例 | 判定 | 数字 |
 |---|---|---|
 | 1 旧版 + 第 15 秒起交零 | 过（坏版本上会响） | 全零 43 秒（第 16–58 秒），第 35 秒报警 |
-| 2 新版 + 同样注入 | 过 | 第 23 秒试录、第 24 秒换新（试录峰值 0.015），全零 8 秒，不报警 |
-| 3 新版 + 所有 tap 都交零，210 秒 | 过 | 试录 7 次、0 次换新；第 195 秒（零段第 180 秒）报警，带 `probe=silent`；试录期间输出设备停启 0 次 |
+| 2 新版 + 同样注入 + 留证 | 过 | 第 24 秒换新，全零 8 秒，不报警；`evidence-*-tap-stale.log` 里 coreaudiod 日志 244 行、清单里有 afplay |
+| 3 新版 + 所有 tap 都交零，210 秒 | 过 | 试录 1 次、常驻换新 6 次、0 次换 tap；第 195 秒（零段第 180 秒）报警，带 `probe=silent`；输出设备停启 0 次 |
 | 4 新版、正常放音 | 过 | 试录 0、换新 0、全零 0 秒 |
-| 5/6 抢麦（不注入） | 6 过；没复现僵死 | 抢麦让耳机输出停启 4 次、48 次，旧版都没僵死；新版全零 0 秒、不误换。回声消除在这台机器上起不来（-10875），配置过程照样触发了 IO 停启 |
+| M 新版 + 第 10 秒起麦克风断流 | 过 | 断流 1 次 → 重开 1 次 → 第 13.2 秒恢复；留下 `evidence-*-mic-stall.log` |
 
-结论：换新、推迟报警、坏版本必响都在真机上验过；真实触发（IO 停启）能造出来，但僵死是偶发的，没能按需复现。下一场飞书会装上这个版本后，看 `.meetap/audio-tap.log` 的 `TAP_STALE_SUMMARY`：试录次数应与「≥ 8 秒的零段」数相当，换新次数正常为 0；如果再遇到僵死，应出现一行 `TAP_STALE_SWAP`。
+`test/tap-real-scenarios.sh`（完整 meetap 管线，放「8 秒发言 + 3–130 秒冷场」的会议，100ms 一格和原片比对）：R1 旧版 4 次误报（≥ 20 秒的冷场各一次）；R2–R5 加旧版对照 R5o：11 过 / 0 不过
+
+| 场景 | 第一版（试录听 3 秒就拆） | 常驻试录 |
+|---|---|---|
+| R2 冷场、无故障 | 0 报警、0 换新 | 0 报警、0 换新、连续丢 0 秒、试录 5 次、内存 +4 MB |
+| R3 发言中途僵死 | 丢 42.9 秒，到最后一段才换回来，中途报警一次 | 只丢僵死那段剩下的 6.3 秒，下一段开口 0.4 秒换回，不报警，留下证据 |
+| R4 冷场开头僵死 | 丢后面两段，到结束没换回来，报警一次 | 冷场后一开口 0.4 秒换回，不报警 |
+| R5 录音中切默认输出（耳机 → 扬声器 → 耳机） | — | 不报警、不误换；丢 1.8 秒，旧版同样切换丢 1.6 秒（切换那一下 afplay 自己丢的，tap `pad=0 drop=0`） |
+
+测试脚本自身踩过的坑：比对阈值要扣掉 afplay `-v 0.3` 的 -10dB（否则原片的轻声在录音里落到阈值以下，算成零碎丢失）；放音要比录音早起约 2 秒，片头留 3 秒静音；`say` 的部分中文语音没下载时只出空文件（Flo），要用 Tingting 并检查电平；虚拟设备（ZoomAudioDevice、Microsoft Teams Audio）系统不让设成默认输出。
+
+还没验到的：真正的僵死（飞书那一刻）和 11-29 的麦克风断流都没能按需复现，换新、重开这两条路是靠故障注入在真机上验的。装上这个版本以后，如果再出现，`.meetap/` 里会有 `evidence-*.log`，`audio-tap.log` 里会有 `TAP_STALE_SWAP` 或 `MIC_RESTART`。
