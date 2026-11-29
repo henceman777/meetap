@@ -1272,6 +1272,84 @@ func notifyZero(_ text: String) {
     try? p.run()
 }
 
+// MARK: - 出事自动留证（--evidence-dir）
+// tap 僵死换新、麦克风断流、静音报警、tap 重建时，把当时所有带音频 IO 的进程和前 3 分钟的系统日志
+// （coreaudiod、本进程、那些进程）写进会话的 .meetap/evidence-<时刻>-<事件>.log。
+// 根因在 coreaudiod 里、按需复现不出来（11-28 七个合成实验都没复现），只能靠下一次现场。
+// 每 60 秒最多一份、每场最多 6 份；log show 在后台跑，不等它、不拖录音。
+var evidenceDir: String? = nil
+var evidenceCount = 0
+var evidenceLastNs: UInt64 = 0
+
+struct AudioProcInfo { let pid: pid_t; let id: String; let input: Bool; let output: Bool }
+
+// 所有进程对象的音频 IO 状态（含本进程）
+@available(macOS 14.4, *)
+func audioProcessSnapshot() -> [AudioProcInfo] {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyProcessObjectList,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    let sysObj = AudioObjectID(kAudioObjectSystemObject)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(sysObj, &addr, 0, nil, &size) == noErr else { return [] }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(sysObj, &addr, 0, nil, &size, &ids) == noErr else { return [] }
+    func u32(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector) -> UInt32 {
+        var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
+                                           mElement: kAudioObjectPropertyElementMain)
+        var v: UInt32 = 0; var sz = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &v) == noErr ? v : 0
+    }
+    return ids.compactMap { id in
+        var a = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyPID, mScope: kAudioObjectPropertyScopeGlobal,
+                                           mElement: kAudioObjectPropertyElementMain)
+        var pid: pid_t = 0; var sz = UInt32(MemoryLayout<pid_t>.size)
+        guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &pid) == noErr else { return nil }
+        a.mSelector = kAudioProcessPropertyBundleID
+        var bid: CFString? = nil; sz = UInt32(MemoryLayout<CFString?>.size)
+        let st = withUnsafeMutablePointer(to: &bid) { AudioObjectGetPropertyData(id, &a, 0, nil, &sz, $0) }
+        let name = (st == noErr ? bid as String? : nil).flatMap { $0.isEmpty ? nil : $0 }
+            ?? executablePath(pid).map { ($0 as NSString).lastPathComponent } ?? "pid:\(pid)"
+        return AudioProcInfo(pid: pid, id: name, input: u32(id, kAudioProcessPropertyIsRunningInput) != 0,
+                             output: u32(id, kAudioProcessPropertyIsRunningOutput) != 0)
+    }
+}
+
+@available(macOS 14.4, *)
+func captureEvidence(_ event: String, _ note: String) {
+    guard let dir = evidenceDir, evidenceCount < 6 else { return }
+    let now = DispatchTime.now().uptimeNanoseconds
+    guard evidenceLastNs == 0 || now - evidenceLastNs > 60_000_000_000 else { return }
+    evidenceLastNs = now
+    evidenceCount += 1
+    let f = DateFormatter(); f.dateFormat = "HHmmss"
+    let path = "\(dir)/evidence-\(f.string(from: Date()))-\(event).log"
+    let procs = audioProcessSnapshot()
+    var head = "event=\(event) at \(Date()) (+\(String(format: "%.0f", Double(now &- recLaunchNs) / 1e9))s): \(note)\n"
+    head += "# audio processes: pid in out id（本进程 pid \(getpid())）\n"
+    for p in procs where p.input || p.output || p.pid == getpid() {
+        head += "\(p.pid) \(p.input ? "in" : "-") \(p.output ? "out" : "-") \(p.id)\n"
+    }
+    head += "# log show --last 3m（coreaudiod、本进程、上面这些进程）\n"
+    guard FileManager.default.createFile(atPath: path, contents: head.data(using: .utf8)),
+          let fh = FileHandle(forWritingAtPath: path) else { return }
+    fh.seekToEndOfFile()
+    let pids = Set([getpid()] + procs.filter { $0.input || $0.output }.map(\.pid))
+    let pred = "(process == \"coreaudiod\" AND NOT eventMessage CONTAINS \"ExclaveRecordingStateHandler\") OR "
+        + pids.sorted().map { "processID == \($0)" }.joined(separator: " OR ")
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+    proc.arguments = ["show", "--style", "compact", "--last", "3m", "--predicate", pred]
+    proc.standardInput = FileHandle.nullDevice
+    proc.standardOutput = fh
+    proc.standardError = fh
+    proc.qualityOfService = .background
+    do { try proc.run(); fputs("EVIDENCE \(event) -> \(path)\n", stderr) } catch {
+        fputs("EVIDENCE \(event) failed (\(error))\n", stderr)
+    }
+}
+
 func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, withMic: Bool,
                  outputRate: Double, zeroAlertText: String?, zeroAlertIgnore: Set<String>,
                  zeroAlertAppFormat: String, zeroAlertAppSep: String) -> Never {
@@ -1369,6 +1447,7 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
     var tapStartNs = DispatchTime.now().uptimeNanoseconds
     func rebuildTap(_ why: String) {
         fputs("TAP_REBUILD (\(why))\n", stderr)
+        captureEvidence("tap-rebuild", why)
         dropProbe(); staleProbe.reset()
         (activeCapture as? TapCapture)?.cleanup()
         let c = TapCapture(source: sysSource)
@@ -1415,6 +1494,7 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
                                   if let t = zeroAlertText, !t.isEmpty {
                                       notifyZero(zeroAlertMessage(t, apps, format: zeroAlertAppFormat, sep: zeroAlertAppSep))
                                   }
+                                  captureEvidence("tap-zero-alert", "apps=\(ZeroGuard.list(apps))")
                               })
     activeZeroGuard = zeroGuard
     let wd = DispatchSource.makeTimerSource(queue: .main)
@@ -1447,6 +1527,7 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
                 micRestartAtNs = now
                 micBackoffNs = 3_000_000_000
                 fputs("WARNING: MIC_STALLED no mic data for \(gapMs) ms (at \((now - launchNs) / 1_000_000) ms)\n", stderr)
+                captureEvidence("mic-stall", "no mic data for \(gapMs) ms")
             } else if micStalled && gapMs < 1000 {
                 micStalled = false
                 fputs("MIC_RESUMED at \((now - launchNs) / 1_000_000) ms\n", stderr)
@@ -1517,6 +1598,7 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
             if p.sampleRate != outputRate {
                 fputs("RESAMPLE tap \(Int(p.sampleRate)) -> \(Int(outputRate))\n", stderr)
             }
+            captureEvidence("tap-stale", "probe heard peak=\(probePeak) while the old tap was zero")
         case .silent:
             // 试录不拆，接着听；只告诉静音报警推迟
             zeroGuard.probeHeardNothing()
@@ -2099,6 +2181,8 @@ guard let cmd = args.first else {
                                 bundle ID 或可执行文件名），日志里照样记成 ignored=
                                 --zero-alert-app-format / --zero-alert-app-sep: 通知里每个 App
                                 的写法（{name} 显示名、{id} bundle ID 或程序名）和分隔符
+                                --evidence-dir: 出事（tap 僵死换新、麦克风断流、静音报警、tap 重建）时
+                                把音频进程和前 3 分钟系统日志存进这个目录
       selftest-resample         重采样自检
       selftest-zero-guard       零段记账 / 静音报警判断逻辑自检
       selftest-stale-probe      僵死 tap 试录换新判断逻辑自检
@@ -2160,8 +2244,11 @@ case "tap-start":
         } else if args[i] == "--zero-alert-app-sep", i + 1 < args.count {
             zeroAlertAppSep = args[i + 1]
             i += 2
+        } else if args[i] == "--evidence-dir", i + 1 < args.count {
+            evidenceDir = args[i + 1]
+            i += 2
         } else {
-            fputs("Usage: tap-start [--output-rate HZ] [--duration N] [--with-mic] [--level-file PATH] [--mic-level-file PATH] [--zero-alert-text TEXT] [--zero-alert-ignore LIST] [--zero-alert-app-format F] [--zero-alert-app-sep S]\n", stderr)
+            fputs("Usage: tap-start [--output-rate HZ] [--duration N] [--with-mic] [--level-file PATH] [--mic-level-file PATH] [--zero-alert-text TEXT] [--zero-alert-ignore LIST] [--zero-alert-app-format F] [--zero-alert-app-sep S] [--evidence-dir DIR]\n", stderr)
             exit(1)
         }
     }
