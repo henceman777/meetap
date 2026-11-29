@@ -841,33 +841,40 @@ final class ZeroGuard {
     static func list(_ apps: [PlayingApp]) -> String { apps.map { $0.display() }.joined(separator: ", ") }
 }
 
-// MARK: - 僵死 tap：试录验证再换新
+// MARK: - 僵死 tap：常驻试录，听到就换新
 // 11-28 实录：飞书开麦让系统重启了耳机输出的 IO，之后旧 tap 回调照常、数据全零整整 639 秒，
 // 同一时刻新建的 tap 却录得到。不能一见全零就重建——会议 App 不说话时放的本来就是纯零，
-// 而默认输出切换后重建的 tap 反而录不到固定往原设备放音的 App。所以先另起一个试录 tap
-// （只量电平、不进录音）：同一秒里试录听到了、旧 tap 还是零，才证明旧 tap 僵死，试录转正；
-// 试录也静音就是真没声音，拆掉。
-// 节奏：同一零段里「有回调、有名单外的 App 在放」累计 8 秒试第一次，没听到就隔 15 秒、
-// 再往后每隔 30 秒试一次；每次最多听 3 秒。一出现非零样本就从头算。
+// 而默认输出切换后重建的 tap 反而录不到固定往原设备放音的 App。所以另起一个试录 tap
+// （只量电平、不进录音）挂着：同一秒里试录听到了、旧 tap 还是零，才证明旧 tap 僵死，试录转正。
+// 试录常驻、不是听几秒就拆：会议里一段发言常常不到 8 秒，「隔一阵试一次」会一次次落在冷场里，
+// 11-28 夜里的真机场景测试（8 秒发言和冷场交替）按那种做法丢了 43 秒发言。
+// - 零段里「有回调、有名单外的 App 在放」累计 firstSec 秒，起试录
+// - 试录听满 listenSec 秒还没声：告诉静音报警推迟（多半是冷场），试录接着听
+// - 每 refreshSec 秒把试录换一个新的：防试录自己也碰上同样的事
+// - 连续 idleSec 秒没有名单外的 App 在放：拆掉试录（没东西可听），之后重新累计
+// - 旧 tap 出现非零样本：拆掉试录，从头算
 // 只做判断、不碰设备，test/zero-guard-selftest.sh 用合成的逐秒序列验它。
 final class StaleProbe {
     static let firstSec = 8
-    static let gapsSec = [15, 30]
     static let listenSec = 3
+    static let refreshSec = 30
+    static let idleSec = 10
+    static let retrySec = 15      // 试录建不起来：再累计这么多秒重试
 
     enum Action: Equatable {
         case none
         case start          // 起一个试录 tap
         case swap           // 试录听到了、旧 tap 还是零：试录转正
-        case silent         // 试录也没听到：拆掉试录
+        case silent         // 试录听满 listenSec 秒还没声：报警推迟（试录不拆）
+        case refresh        // 换一个新的试录 tap
+        case idle           // 没有 App 在放了：拆掉试录
         case mainResumed    // 试录期间旧 tap 自己出了数据：拆掉试录
     }
 
-    private var evidence = 0          // 本零段里「有回调、有声音在放」的秒数
+    private var evidence = 0          // 本零段里、试录之外「有回调、有声音在放」的秒数
     private var nextAt = StaleProbe.firstSec
-    private var gapIdx = 0
     private(set) var probing = false
-    private var listened = 0
+    private var listened = 0, notPlaying = 0, silentSent = false
 
     // 每秒一次。mainNonzero：旧 tap 这一秒交出了非零样本；probeHeard：试录 tap 这一秒听到了
     func tick(cb: Bool, mainNonzero: Bool, playing: Bool, probeHeard: Bool) -> Action {
@@ -876,27 +883,28 @@ final class StaleProbe {
             reset()
             return was ? .mainResumed : .none
         }
-        if cb && playing { evidence += 1 }
         if probing {
+            if probeHeard { reset(); return .swap }
             listened += 1
-            if probeHeard { probing = false; scheduleNext(); return .swap }
-            if listened >= Self.listenSec { probing = false; scheduleNext(); return .silent }
+            notPlaying = playing ? 0 : notPlaying + 1
+            if notPlaying >= Self.idleSec { reset(); return .idle }
+            if !silentSent && listened >= Self.listenSec { silentSent = true; return .silent }
+            if listened % Self.refreshSec == 0 { return .refresh }
             return .none
         }
+        if cb && playing { evidence += 1 }
         guard evidence >= nextAt else { return .none }
-        probing = true; listened = 0
+        probing = true; listened = 0; notPlaying = 0; silentSent = false
         return .start
     }
 
-    // 试录 tap 没建起来：当作这次没听到，按节奏推后
-    func probeFailed() { probing = false; scheduleNext() }
+    // 试录 tap 没建起来：再累计 retrySec 秒重试
+    func probeFailed() { probing = false; nextAt = evidence + Self.retrySec }
 
-    // 非零样本出现、或 tap 另外被重建：从头算
-    func reset() { evidence = 0; nextAt = Self.firstSec; gapIdx = 0; probing = false; listened = 0 }
-
-    private func scheduleNext() {
-        nextAt = evidence + Self.gapsSec[min(gapIdx, Self.gapsSec.count - 1)]
-        gapIdx += 1
+    // 非零样本出现、换新、或 tap 另外被重建：从头算
+    func reset() {
+        evidence = 0; nextAt = Self.firstSec
+        probing = false; listened = 0; notPlaying = 0; silentSent = false
     }
 }
 
@@ -1145,7 +1153,7 @@ final class TapCapture {
 var activeCapture: AnyObject? = nil
 // 正在试录的 tap（僵死检测用，平时为 nil）和整场的试录 / 换新次数（退出时记一行）
 var activeProbe: AnyObject? = nil
-var staleProbeCount = 0, staleSwapCount = 0
+var staleProbeCount = 0, staleRefreshCount = 0, staleSwapCount = 0
 
 func cleanupAndExit(_ code: Int32) -> Never {
     if #available(macOS 14.4, *) {
@@ -1154,7 +1162,7 @@ func cleanupAndExit(_ code: Int32) -> Never {
     }
     activeMic?.cleanup()
     activeWriter?.logSummary()
-    fputs("TAP_STALE_SUMMARY probes=\(staleProbeCount) swaps=\(staleSwapCount)\n", stderr)
+    fputs("TAP_STALE_SUMMARY probes=\(staleProbeCount) refreshes=\(staleRefreshCount) swaps=\(staleSwapCount)\n", stderr)
     let rel = Double(DispatchTime.now().uptimeNanoseconds &- recLaunchNs) / 1e9
     activeZeroGuard?.finish(wall: Date(), rel: rel)
     exit(code)
@@ -1439,18 +1447,24 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
         let probe = activeProbe as? TapCapture
         let probePeak = probe?.gate.takePeak() ?? 0
         let at = String(format: "at %@ (+%.0fs)", staleFmt.string(from: Date()), rel)
-        switch staleProbe.tick(cb: secCallbacks > 0, mainNonzero: nonzero,
-                               playing: !playing.isEmpty, probeHeard: probePeak > 0) {
+        let action = staleProbe.tick(cb: secCallbacks > 0, mainNonzero: nonzero,
+                                     playing: !playing.isEmpty, probeHeard: probePeak > 0)
+        switch action {
         case .none:
             break
-        case .start:
+        case .start, .refresh:
+            let refresh = action == .refresh
             dropProbe()
             let p = TapCapture(source: sysSource, standby: true)
             do {
                 try p.start()
                 activeProbe = p
-                staleProbeCount += 1
-                fputs("TAP_STALE_PROBE \(at) apps=\(ZeroGuard.list(playing))\n", stderr)
+                if refresh {
+                    staleRefreshCount += 1
+                } else {
+                    staleProbeCount += 1
+                    fputs("TAP_STALE_PROBE \(at) apps=\(ZeroGuard.list(playing))\n", stderr)
+                }
             } catch {
                 p.cleanup()
                 staleProbe.probeFailed()
@@ -1472,9 +1486,12 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
                 fputs("RESAMPLE tap \(Int(p.sampleRate)) -> \(Int(outputRate))\n", stderr)
             }
         case .silent:
-            dropProbe()
+            // 试录不拆，接着听；只告诉静音报警推迟
             zeroGuard.probeHeardNothing()
-            fputs("TAP_STALE_PROBE_SILENT \(at) probe heard nothing either\n", stderr)
+            fputs("TAP_STALE_PROBE_SILENT \(at) probe heard nothing either (keeps listening)\n", stderr)
+        case .idle:
+            dropProbe()
+            fputs("TAP_STALE_PROBE_IDLE \(at) nothing playing, probe dropped\n", stderr)
         case .mainResumed:
             dropProbe()
             fputs("TAP_STALE_PROBE_CANCEL \(at) tap resumed on its own\n", stderr)
@@ -1898,7 +1915,7 @@ func runSelftestZeroGuard() -> Never {
 }
 
 // 僵死 tap 试录判断自检（test/zero-guard-selftest.sh 调用，不碰音频设备）。
-// 用合成的逐秒序列驱动 StaleProbe（必要时连同 ZeroGuard），核对什么时候试录、什么时候换新。
+// 用合成的逐秒序列驱动 StaleProbe（必要时连同 ZeroGuard），核对什么时候试录、换新、拆掉。
 func runSelftestStaleProbe() -> Never {
     var failures = 0
     func check(_ ok: Bool, _ msg: String) {
@@ -1922,19 +1939,24 @@ func runSelftestStaleProbe() -> Never {
     let notPlaying = (true, false, false, false) // 没有名单外的 App 在放
     let noCb = (false, false, true, true)        // 回调都没了（归看门狗重建管）
 
-    do {  // 11-28：正常 10 秒后旧 tap 僵死 → 第 8 个零秒起试录，下一秒听到就换
-        let r = run(Array(repeating: sound, count: 10) + Array(repeating: stale, count: 20))
+    do {  // 11-28：正常 10 秒后旧 tap 僵死、一直有人说话 → 零 8 秒起试录、下一秒换新
+        let r = run(Array(repeating: sound, count: 10) + Array(repeating: stale, count: 9)
+                    + Array(repeating: sound, count: 10))   // 换新后新 tap 有声
         check(r[.start] == [18] && r[.swap] == [19] && r[.silent] == nil,
               "旧 tap 僵死：零 8 秒起试录、试录一听到就换新（实际 \(r)）")
     }
-    do {  // 真没人说话：试录也静音 → 不换，间隔 8 → 15 → 30 → 30
+    do {  // 真没人说话：试录挂着不拆，3 秒没声告诉报警推迟，每 30 秒换一个新的试录
         let r = run(Array(repeating: silence, count: 100))
-        check(r[.start] == [8, 26, 59, 92] && r[.silent] == [11, 29, 62, 95] && r[.swap] == nil,
-              "真静音不换 tap，每次最多听 3 秒，之后隔 15、30、30 秒再试（实际 \(r)）")
+        check(r[.start] == [8] && r[.silent] == [11] && r[.refresh] == [38, 68, 98] && r[.swap] == nil,
+              "真静音不换 tap：试录常驻，第 3 秒报静音、每 30 秒换新试录（实际 \(r)）")
     }
-    do {  // 中间出现非零样本 → 从头按 8 秒算
+    do {  // 冷场里僵死、冷场后才有人说话：试录一直挂着，一出声就换新（旧做法会一次次错过）
+        let r = run(Array(repeating: silence, count: 30) + Array(repeating: stale, count: 5))
+        check(r[.start] == [8] && r[.swap] == [31], "冷场后第一秒有声就换新（实际 \(r)）")
+    }
+    do {  // 中间出现非零样本 → 拆掉试录、从头按 8 秒算
         let r = run(Array(repeating: silence, count: 30) + [sound] + Array(repeating: silence, count: 10))
-        check(r[.start] == [8, 26, 39], "出现非零样本后重新从 8 秒算（实际 \(r[.start] ?? [])）")
+        check(r[.start] == [8, 39] && r[.mainResumed] == [31], "旧 tap 自己出声：拆掉试录，再零 8 秒才重新试录（实际 \(r)）")
     }
     do {  // 短零段（会议里说话间隙）不试录
         var seq: [(Bool, Bool, Bool, Bool)] = []
@@ -1959,46 +1981,64 @@ func runSelftestStaleProbe() -> Never {
         let r = run(Array(repeating: silence, count: 8) + [(true, true, true, true)])
         check(r[.mainResumed] == [9] && r[.swap] == nil, "两边同一秒都有声：不换（实际 \(r)）")
     }
-    do {  // 试录 tap 建不起来 → 当作没听到，按节奏推后
+    do {  // 试录 tap 建不起来 → 再累计 15 秒重试
         let r = run(Array(repeating: stale, count: 60), failStart: true)
-        check(r[.start] == [8, 23, 53], "试录建不起来：隔 15、30 秒再试（实际 \(r[.start] ?? [])）")
+        check(r[.start] == [8, 23, 38, 53], "试录建不起来：每 15 秒重试（实际 \(r[.start] ?? [])）")
     }
-    do {  // 换了以后新 tap 也是零（刚好没人说话了）→ 15 秒后再试
+    do {  // 试录期间 App 都不放了（会开完了）→ 连续 10 秒拆掉试录
+        let r = run(Array(repeating: silence, count: 8) + Array(repeating: notPlaying, count: 12))
+        check(r[.start] == [8] && r[.idle] == [18], "试录期间连续 10 秒没 App 在放：拆掉试录（实际 \(r)）")
+    }
+    do {  // 换新后新 tap 也是零（刚好没人说话了）→ 再零 8 秒起新的试录
         let r = run(Array(repeating: stale, count: 9) + Array(repeating: silence, count: 20))
-        check(r[.swap] == [9] && r[.start] == [8, 24], "换新后仍是零：15 秒后再试（实际 \(r)）")
+        check(r[.swap] == [9] && r[.start] == [8, 17] && r[.silent] == [20], "换新后仍是零：再零 8 秒起新试录（实际 \(r)）")
     }
 
-    // 连同 ZeroGuard 整段推演：一直有人说话，旧 tap 第 23 秒僵死。
-    // newWorks=true 是 11-28 那种（新建的 tap 正常）；false 是「换了也没用」（MEETAP_TAP_FAULT_ZERO_ALL）
-    func world(newWorks: Bool, seconds: Int) -> (swaps: [Int], alerts: [Int], zeroSecs: Int) {
+    // 连同 ZeroGuard 整段推演。voice(t)：这一秒有没有人说话；旧 tap 从 dieAt 秒起僵死；
+    // newWorks：新建的 tap 好不好（false =「换了也没用」，MEETAP_TAP_FAULT_ZERO_ALL）。
+    // 返回换新时刻、报警时刻、丢掉的有声秒数
+    func world(newWorks: Bool, seconds: Int, dieAt: Int, voice: (Int) -> Bool) -> (swaps: [Int], alerts: [Int], lost: Int) {
         let p = StaleProbe()
         var alerts: [Int] = [], swaps: [Int] = []
         var sec = 0
         let g = ZeroGuard(log: { _ in }, alert: { _ in alerts.append(sec) })
-        let teams = PlayingApp(id: "com.electron.lark.iron", name: "Feishu")
-        var tapWorks = true, zeroSecs = 0
+        let feishu = PlayingApp(id: "com.electron.lark.iron", name: "Feishu")
+        var tapWorks = true, lost = 0
         for s in 1...seconds {
             sec = s
-            if s == 23 { tapWorks = false }
-            let main = tapWorks
-            if !main { zeroSecs += 1 }
-            g.feed(ZeroGuard.Tick(cb: true, nonzero: main, playing: main ? [] : [teams],
+            if s == dieAt { tapWorks = false }
+            let v = voice(s)
+            let main = tapWorks && v
+            if v && !main { lost += 1 }
+            g.feed(ZeroGuard.Tick(cb: true, nonzero: main, playing: main ? [] : [feishu],
                                   wall: Date(timeIntervalSince1970: Double(s)), rel: Double(s)))
-            switch p.tick(cb: true, mainNonzero: main, playing: true, probeHeard: newWorks) {
+            switch p.tick(cb: true, mainNonzero: main, playing: true, probeHeard: newWorks && v) {
             case .swap: swaps.append(s); tapWorks = true
             case .silent: g.probeHeardNothing()
             default: break
             }
         }
-        return (swaps, alerts, zeroSecs)
+        return (swaps, alerts, lost)
     }
     do {
-        let r = world(newWorks: true, seconds: 600)
-        check(r.swaps == [31] && r.alerts.isEmpty && r.zeroSecs == 9,
-              "11-28 重演：第 31 秒换新，只丢 9 秒、不弹报警（实际 swaps=\(r.swaps) alerts=\(r.alerts) zero=\(r.zeroSecs)s）")
-        let b = world(newWorks: false, seconds: 600)
+        let r = world(newWorks: true, seconds: 600, dieAt: 23, voice: { _ in true })
+        check(r.swaps == [31] && r.alerts.isEmpty && r.lost == 9,
+              "11-28 重演（一直有人说话）：第 31 秒换新，只丢 9 秒、不弹报警（实际 swaps=\(r.swaps) alerts=\(r.alerts) lost=\(r.lost)s）")
+        let b = world(newWorks: false, seconds: 600, dieAt: 23, voice: { _ in true })
         check(b.swaps.isEmpty && b.alerts == [202],
               "换了也没用（新 tap 也交零）：不换，试录静音后推迟到零段第 180 秒报警（实际 swaps=\(b.swaps) alerts=\(b.alerts)）")
+    }
+    do {  // 真机场景测试那段「会议」：8 秒发言和冷场（3/6/10/25/45/70/130 秒）交替
+        var segs: [(Int, Int)] = [], t = 0
+        for g in [3, 6, 10, 25, 45, 70, 130] { segs.append((t, t + 8)); t += 8 + g }
+        segs.append((t, t + 8))
+        let voice: (Int) -> Bool = { s in segs.contains { s > $0.0 && s <= $0.1 } }
+        let mid = world(newWorks: true, seconds: 360, dieAt: 30, voice: voice)   // 第 3 段发言说到一半僵死
+        check(mid.swaps == [44] && mid.lost == 5 && mid.alerts.isEmpty,
+              "发言中途僵死：下一段一开口就换新，只丢 5 秒（实际 swaps=\(mid.swaps) lost=\(mid.lost)s alerts=\(mid.alerts)）")
+        let gap = world(newWorks: true, seconds: 360, dieAt: 139, voice: voice)  // 70 秒冷场刚开始时僵死
+        check(gap.swaps == [208] && gap.lost == 1 && gap.alerts.isEmpty,
+              "冷场开头僵死：冷场后第一秒就换新，只丢 1 秒（实际 swaps=\(gap.swaps) lost=\(gap.lost)s alerts=\(gap.alerts)）")
     }
     print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
     exit(failures == 0 ? 0 : 1)
