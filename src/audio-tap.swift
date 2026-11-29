@@ -97,6 +97,10 @@ var faultZeroFromNs: UInt64 = 0
 var faultZeroUntilNs: UInt64 = .max
 var faultZeroAllTaps = false
 var tapInstanceCount = 0   // tap-start 里建过几个 TapCapture（只在主队列改）
+// 麦克风断流注入（MEETAP_MIC_FAULT_STALL_AFTER=N）：开录第 N 秒起，第一个麦克风实例的回调直接返回、
+// 不交数据（等同 11-29 那种传输停了），用来验证断流后重开麦克风。0 = 关。
+var faultMicStallFromNs: UInt64 = 0
+var micInstanceCount = 0
 
 // MARK: - 麦克风采集与混音（--with-mic，借鉴 meetily ring-buffer 混音架构）
 // meetily 经验（core_audio.rs / pipeline.rs, MIT）：绝不让外部进程（ffmpeg
@@ -473,7 +477,14 @@ final class MicCapture {
     private var rateListener: AudioObjectPropertyListenerBlock?
     private(set) var sampleRate: Float64 = 0
 
-    init(source: Source) { self.source = source }
+    // 故障注入只作用于第一个麦克风实例
+    private let faulty: Bool
+
+    init(source: Source) {
+        self.source = source
+        faulty = micInstanceCount == 0
+        micInstanceCount += 1
+    }
 
     func start() throws {
         guard let dev = defaultInputDevice() else {
@@ -498,11 +509,13 @@ final class MicCapture {
         // 闭包外捕获为局部量：避免回调隐式捕获 self，保证实时线程零分配
         let ring = source.ring
         let rs = LinearResampler(inRate: sampleRate, outRate: source.outRate)
+        let stallFrom = faulty ? faultMicStallFromNs : 0
 
         var pid: AudioDeviceIOProcID?
         let st = AudioDeviceCreateIOProcIDWithBlock(&pid, dev, ioQueue) {
             _, inInputData, _, _, _ in
             if writeFailedFlag.pointee { return }
+            if stallFrom != 0 && DispatchTime.now().uptimeNanoseconds >= stallFrom { return }   // 故障注入：断流
             let abl = UnsafeMutableAudioBufferListPointer(
                 UnsafeMutablePointer(mutating: inInputData))
             guard abl.count > 0 else { return }
@@ -1287,6 +1300,11 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
                      faultZeroAllTaps ? "all taps" : "first tap only"), stderr)
     }
 
+    if let m = env["MEETAP_MIC_FAULT_STALL_AFTER"].flatMap(Double.init), m > 0 {
+        faultMicStallFromNs = launchNs + UInt64(m * 1e9)
+        fputs(String(format: "FAULT_INJECT mic stalls from +%.0fs (first mic only)\n", m), stderr)
+    }
+
     // 装配：tap、麦克风各一路（Source），各自重采样到 outputRate 写进自己的 ring；
     // OutputWriter 按墙钟取数混音写 stdout。写线程等 tap 起来才启动：tap 起不来就
     // 不出一个字节直接退出，让 meetap 的健康探测照常判失败、重试。启动后先补齐
@@ -1391,6 +1409,7 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
     var backoffNs: UInt64 = 3_000_000_000
     var restarts = 0
     var tapFirstLogged = false, micFirstLogged = false, micNoDataWarned = false, micStalled = false
+    var micRestartAtNs: UInt64 = 0, micBackoffNs: UInt64 = 3_000_000_000, micRestarts = 0
     let zeroGuard = ZeroGuard(log: { fputs($0 + "\n", stderr) },
                               alert: { apps in
                                   if let t = zeroAlertText, !t.isEmpty {
@@ -1418,15 +1437,28 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
             micNoDataWarned = true
             fputs("WARNING: MIC_NO_DATA mic opened but delivered nothing for 5s\n", stderr)
         }
-        // 麦克风出过数据后断流（实测蓝牙耳机通话模式下偶发）：断流/恢复各记一行
-        if activeMic != nil && micFirst > 0 {
+        // 麦克风出过数据后断流：断流/恢复各记一行，断流期间在进程内重开麦克风。
+        // 实测蓝牙耳机通话模式下偶发；11-29 飞书会议进程一起来，系统暂停又恢复了本进程的麦克风 IO，
+        // 传输线程却没再跑起来，麦克风断了 7 分 15 秒（会议 App 下一次动它才恢复）。
+        if let ms = micSource, micFirst > 0 {
             let gapMs = (now - micLast) / 1_000_000
             if !micStalled && gapMs > 2000 {
                 micStalled = true
+                micRestartAtNs = now
+                micBackoffNs = 3_000_000_000
                 fputs("WARNING: MIC_STALLED no mic data for \(gapMs) ms (at \((now - launchNs) / 1_000_000) ms)\n", stderr)
             } else if micStalled && gapMs < 1000 {
                 micStalled = false
                 fputs("MIC_RESUMED at \((now - launchNs) / 1_000_000) ms\n", stderr)
+            }
+            if micStalled && now >= micRestartAtNs {
+                micRestarts += 1
+                fputs("MIC_RESTART \(micRestarts) (stalled \(gapMs) ms)\n", stderr)
+                activeMic?.cleanup()
+                activeMic = nil
+                startMic(ms)
+                micRestartAtNs = now + micBackoffNs
+                micBackoffNs = min(micBackoffNs * 2, 30_000_000_000)
             }
         }
         // 零段记账 / 静音报警：整场每秒都查（不能照抄下面「出过数据就不管」的条件）
@@ -2075,6 +2107,7 @@ guard let cmd = args.first else {
       MEETAP_TAP_FAULT_ZERO_AFTER=N  从开录第 N 秒起把开录时建的第一个 tap 交来的数据清零（回调照常）
       MEETAP_TAP_FAULT_ZERO_FOR=M    配合上一条：只清零 M 秒
       MEETAP_TAP_FAULT_ZERO_ALL=1    配合上一条：之后新建的 tap（试录、重建）也一律清零
+      MEETAP_MIC_FAULT_STALL_AFTER=N 从开录第 N 秒起第一个麦克风实例不再交数据（断流）
 
     """, stderr)
     exit(1)
