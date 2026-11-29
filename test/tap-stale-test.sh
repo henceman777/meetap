@@ -1,16 +1,19 @@
 #!/bin/bash
 # 僵死 tap 试录换新的真机测试。要音频设备：会从默认输出放一段很轻的 440Hz 正弦音
-# （用例 1–4 共约 6.5 分钟；--vpio 再加 3 分钟）。
+# （用例 1–4、M 共约 7 分钟；--vpio 再加 3 分钟）。
 # 只跑 audio-tap（不走 meetap、不碰 ~/Record），输出 PCM 落到临时目录逐秒统计全零秒。
 #
 #   用例 1  main 上的旧二进制 + 故障注入（第 15 秒起开录时建的 tap 交零）：应一直零到结束、记 TAP_ZERO_ALERT
 #           —— 证明这个测试在坏版本上抓得住
-#   用例 2  新二进制 + 同样的故障注入：应 TAP_STALE_SWAP、全零秒 ≤ 12、不报警
-#   用例 3  新二进制 + MEETAP_TAP_FAULT_ZERO_ALL=1（换了也没用），跑 210 秒：应有试录、不换新；试录静音后报警
-#           推迟到零段第 180 秒（带 probe=silent）；整段里输出设备没有被停启过（试录不打扰正在放的声音）
+#   用例 2  新二进制 + 同样的故障注入 + --evidence-dir：应 TAP_STALE_SWAP、全零秒 ≤ 12、不报警；
+#           留下一份 tap-stale 证据（有放音进程清单、有 coreaudiod 日志）
+#   用例 3  新二进制 + MEETAP_TAP_FAULT_ZERO_ALL=1（换了也没用），跑 210 秒：试录 1 次、常驻并每 30 秒换新 ≥ 5 次、
+#           不换 tap；试录静音后报警推迟到零段第 180 秒（带 probe=silent）；整段里输出设备没有被停启过
 #   用例 4  新二进制、不注入故障、一直有声：应 0 试录、0 换新、全零秒 0
+#   用例 M  新二进制 + 麦克风 + MEETAP_MIC_FAULT_STALL_AFTER=10：应 MIC_STALLED → MIC_RESTART → MIC_RESUMED，
+#           之后麦克风回调不断；留下一份 mic-stall 证据
 #   --vpio  再加用例 5/6：不注入故障，录 90 秒，第 15、35、55 秒各起一次开了回声消除的程序抢麦 10 秒
-#           （复现 11-28 飞书开麦：系统会把输出设备的 IO 停启几次），旧、新二进制各跑一遍。
+#           （模拟 11-28 飞书开麦：系统会把输出设备的 IO 停启几次），旧、新二进制各跑一遍。
 #           实测 IO 停启不一定让 tap 僵死：旧版僵死了，验新版换得回来；旧版没僵死，只验新版不出错
 #           （11-28 实测旧版两轮分别停启 4 次、48 次，都没僵死；抢麦程序在这台机器上回声消除起不来，见 vpio-client.swift）
 #   --vpio-only  只跑用例 5/6
@@ -92,7 +95,7 @@ for line in sys.stdin:
 print(n)' "$1" "$2"
 }
 
-PASS=0; FAIL=0
+PASS=0; FAIL=0; EXTRA_ARGS=()
 verdict() {  # verdict <通过?> <说明>
     if [[ "$1" == "1" ]]; then PASS=$((PASS + 1)); echo "  过   $2"; else FAIL=$((FAIL + 1)); echo "  不过 $2"; fi
 }
@@ -103,7 +106,7 @@ run_case() {
     echo "== ${name} =="
     CASE_T0=$(date '+%Y-%m-%d %H:%M:%S')
     afplay -v 0.3 "${TMP}/tone.wav" & AFPLAY_PID=$!
-    env "$@" "${bin}" tap-start --output-rate 48000 --duration "${dur}" \
+    env "$@" "${bin}" tap-start --output-rate 48000 --duration "${dur}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
         > "${TMP}/${name}.f32" 2> "${TMP}/${name}.log" &
     local tap=$!
     if (( vpio > 0 )); then
@@ -120,8 +123,9 @@ run_case() {
     PROBES=$(grep -c '^TAP_STALE_PROBE at' "${TMP}/${name}.log" || true)
     SWAPS=$(grep -c '^TAP_STALE_SWAP' "${TMP}/${name}.log" || true)
     ALERTS=$(grep -c '^TAP_ZERO_ALERT' "${TMP}/${name}.log" || true)
+    REFRESHES=$(sed -nE 's/^TAP_STALE_SUMMARY .*refreshes=([0-9]+).*/\1/p' "${TMP}/${name}.log" | head -1)
     echo "  全零秒 ${ZERO_N}（${ZERO_LIST:-无}）  试录 ${PROBES}  换新 ${SWAPS}  报警 ${ALERTS}"
-    { grep -E '^(FAULT_INJECT|TAP_ZERO_|TAP_STALE|TAP_REBUILD)' "${TMP}/${name}.log" || true; } | sed 's/^/    | /'
+    { grep -E '^(FAULT_INJECT|TAP_ZERO_|TAP_STALE|TAP_REBUILD|MIC_|WARNING: MIC|EVIDENCE)' "${TMP}/${name}.log" || true; } | sed 's/^/    | /'
     if [[ -f "${TMP}/${name}.vpio.log" ]]; then
         sed 's/^/    vpio| /' "${TMP}/${name}.vpio.log"
         cp "${TMP}/${name}.vpio.log" "/tmp/tap-stale-test-${name}.vpio.log"
@@ -132,18 +136,39 @@ if ${BASIC}; then
     run_case case1-old "${TMP}/audio-tap-old" 60 0 MEETAP_TAP_FAULT_ZERO_AFTER=15
     verdict "$(( ZERO_N >= 40 && ALERTS == 1 ))" "用例 1 旧版：第 15 秒起一直零（${ZERO_N} 秒 ≥ 40）且报警（${ALERTS}）"
 
-    run_case case2-new "${TMP}/audio-tap-new" 60 0 MEETAP_TAP_FAULT_ZERO_AFTER=15
+    mkdir -p "${TMP}/evid2"
+    EXTRA_ARGS=(--evidence-dir "${TMP}/evid2"); run_case case2-new "${TMP}/audio-tap-new" 60 0 MEETAP_TAP_FAULT_ZERO_AFTER=15
+    EXTRA_ARGS=()
     verdict "$(( SWAPS == 1 && ZERO_N <= 12 && ALERTS == 0 ))" "用例 2 新版：换新 1 次（${SWAPS}）、全零 ≤ 12 秒（${ZERO_N}）、不报警（${ALERTS}）"
+    sleep 8   # log show 在后台写证据
+    EV=$(ls "${TMP}/evid2/"evidence-*-tap-stale.log 2>/dev/null | head -1)
+    EV_CA=$( [[ -n "${EV}" ]] && grep -c "coreaudiod" "${EV}" || echo 0 )
+    EV_AF=$( [[ -n "${EV}" ]] && grep -cE "^[0-9]+ - out afplay" "${EV}" || echo 0 )
+    verdict "$(( EV_CA > 10 && EV_AF >= 1 ))" "用例 2 留证：$(basename "${EV:-无}")，coreaudiod 日志 ${EV_CA} 行、清单里有 afplay（${EV_AF}）"
+    [[ -n "${EV}" ]] && cp "${EV}" /tmp/tap-stale-test-case2-evidence.log
 
     run_case case3-new-all "${TMP}/audio-tap-new" 210 0 MEETAP_TAP_FAULT_ZERO_AFTER=15 MEETAP_TAP_FAULT_ZERO_ALL=1
     ALERT_REL=$(sed -nE 's/^TAP_ZERO_ALERT .*\(\+([0-9]+)s\).*probe=silent.*/\1/p' "${TMP}/case3-new-all.log" | head -1)
-    verdict "$(( PROBES >= 5 && SWAPS == 0 && ALERTS == 1 ))" "用例 3 换了也没用：试录 ≥ 5（${PROBES}）、不换（${SWAPS}）、报警 1 次（${ALERTS}）"
+    verdict "$(( PROBES == 1 && ${REFRESHES:-0} >= 5 && SWAPS == 0 && ALERTS == 1 ))" "用例 3 换了也没用：试录 1 次（${PROBES}）、常驻换新试录 ≥ 5 次（${REFRESHES:-0}）、不换（${SWAPS}）、报警 1 次（${ALERTS}）"
     verdict "$(( ${ALERT_REL:-0} >= 193 && ${ALERT_REL:-0} <= 197 ))" "用例 3 报警推迟：开录第 ${ALERT_REL:-无} 秒报（零段第 180 秒 ≈ 第 195 秒），带 probe=silent"
     MID_STOPS=$(mid_stops "${CASE_T0}" "${CASE_T1}")
-    verdict "$(( MID_STOPS == 0 ))" "用例 3 试录 ${PROBES} 次期间，输出设备被停启 ${MID_STOPS} 次（应为 0）"
+    verdict "$(( MID_STOPS == 0 ))" "用例 3 试录常驻、换了 ${REFRESHES:-0} 次期间，输出设备被停启 ${MID_STOPS} 次（应为 0）"
 
     run_case case4-new-clean "${TMP}/audio-tap-new" 60 0 MEETAP_NOOP=1
     verdict "$(( PROBES == 0 && SWAPS == 0 && ZERO_N == 0 ))" "用例 4 正常：不试录（${PROBES}）、不换（${SWAPS}）、无全零秒（${ZERO_N}）"
+
+    mkdir -p "${TMP}/evidm"
+    EXTRA_ARGS=(--with-mic --mic-level-file "${TMP}/mic-level" --evidence-dir "${TMP}/evidm")
+    run_case caseM-new-mic-stall "${TMP}/audio-tap-new" 30 0 MEETAP_MIC_FAULT_STALL_AFTER=10
+    EXTRA_ARGS=()
+    L="${TMP}/caseM-new-mic-stall.log"
+    ST=$(grep -c '^WARNING: MIC_STALLED' "${L}" || true); RS=$(grep -c '^MIC_RESTART' "${L}" || true)
+    RE=$(grep -c '^MIC_RESUMED' "${L}" || true)
+    RE_AT=$(sed -nE 's/^MIC_RESUMED at ([0-9]+) ms.*/\1/p' "${L}" | head -1)
+    verdict "$(( ST == 1 && RS >= 1 && RE == 1 && ${RE_AT:-99999} <= 16000 ))" "用例 M 麦克风断流：断流 ${ST} 次、重开 ${RS} 次、恢复 ${RE} 次（第 ${RE_AT:-无} ms，应 ≤ 16000）"
+    sleep 8
+    EVM=$(ls "${TMP}/evidm/"evidence-*-mic-stall.log 2>/dev/null | head -1)
+    verdict "$([[ -n "${EVM}" ]] && echo 1 || echo 0)" "用例 M 留证：$(basename "${EVM:-无}")"
 fi
 
 if ${WITH_VPIO}; then
