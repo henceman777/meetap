@@ -90,9 +90,17 @@ var zgPeak: Float = 0
 var zgCallbacks: Int = 0
 // 故障注入（环境变量 MEETAP_TAP_FAULT_ZERO_AFTER=N[ MEETAP_TAP_FAULT_ZERO_FOR=M]）：
 // 从开录第 N 秒起（持续 M 秒，不给就一直）把 tap 回调交来的数据清零、回调照常，
-// 模拟「回调照常、数据全零」的漏录，用来验证零段日志和静音报警。0 = 关。
+// 模拟「回调照常、数据全零」的漏录，用来验证零段日志、静音报警和僵死 tap 换新。0 = 关。
+// 默认只作用于开录时建的第一个 tap（模拟 11-28 那种「旧 tap 僵死、新建的正常」）；
+// MEETAP_TAP_FAULT_ZERO_ALL=1 让之后新建的 tap（试录、重建）也一律交零，验「换了也没用」时报警照响。
 var faultZeroFromNs: UInt64 = 0
 var faultZeroUntilNs: UInt64 = .max
+var faultZeroAllTaps = false
+var tapInstanceCount = 0   // tap-start 里建过几个 TapCapture（只在主队列改）
+// 麦克风断流注入（MEETAP_MIC_FAULT_STALL_AFTER=N）：开录第 N 秒起，第一个麦克风实例的回调直接返回、
+// 不交数据（等同 11-29 那种传输停了），用来验证断流后重开麦克风。0 = 关。
+var faultMicStallFromNs: UInt64 = 0
+var micInstanceCount = 0
 
 // MARK: - 麦克风采集与混音（--with-mic，借鉴 meetily ring-buffer 混音架构）
 // meetily 经验（core_audio.rs / pipeline.rs, MIT）：绝不让外部进程（ffmpeg
@@ -469,7 +477,14 @@ final class MicCapture {
     private var rateListener: AudioObjectPropertyListenerBlock?
     private(set) var sampleRate: Float64 = 0
 
-    init(source: Source) { self.source = source }
+    // 故障注入只作用于第一个麦克风实例
+    private let faulty: Bool
+
+    init(source: Source) {
+        self.source = source
+        faulty = micInstanceCount == 0
+        micInstanceCount += 1
+    }
 
     func start() throws {
         guard let dev = defaultInputDevice() else {
@@ -494,11 +509,13 @@ final class MicCapture {
         // 闭包外捕获为局部量：避免回调隐式捕获 self，保证实时线程零分配
         let ring = source.ring
         let rs = LinearResampler(inRate: sampleRate, outRate: source.outRate)
+        let stallFrom = faulty ? faultMicStallFromNs : 0
 
         var pid: AudioDeviceIOProcID?
         let st = AudioDeviceCreateIOProcIDWithBlock(&pid, dev, ioQueue) {
             _, inInputData, _, _, _ in
             if writeFailedFlag.pointee { return }
+            if stallFrom != 0 && DispatchTime.now().uptimeNanoseconds >= stallFrom { return }   // 故障注入：断流
             let abl = UnsafeMutableAudioBufferListPointer(
                 UnsafeMutablePointer(mutating: inInputData))
             guard abl.count > 0 else { return }
@@ -744,10 +761,14 @@ func zeroAlertMessage(_ template: String, _ apps: [PlayingApp],
 //   什么都没在放时不报）。12:01 那场是「回调照常、数据全零」，录到第 19 分钟才坏。
 // - 忽略名单（zero_alert_ignore）：有的 App 一直开着输出流、放的却是静音（实测 Amazon
 //   WorkSpaces），不排除就会每次提前开录都误报。名单里的进程不算「有声音在放」，日志照记。
+// - 试录也静音（StaleProbe 另起的新 tap 同样听不到）时推迟到 alertAfterSilentProbeSec 秒：
+//   多半是冷场。飞书不说话时放的就是纯零，11-28 一场 3 小时 48 分的会按 20 秒报了 19 次、
+//   全是误报（最长冷场 117 秒）；所有 tap 一起坏（如授权失效）仍会在 3 分钟内报。
 // 不碰音频设备，test/zero-guard-selftest.sh 用合成的逐秒序列验它。
 final class ZeroGuard {
     static let spanMinSec = 3
     static let alertPlayingSec = 20
+    static let alertAfterSilentProbeSec = 180
 
     struct Tick {
         let cb: Bool          // 这一秒 tap 有没有回调
@@ -763,6 +784,7 @@ final class ZeroGuard {
     private var zeroRun = 0, playingSec = 0, cbSec = 0
     private var startWall = Date(), startRel = 0.0
     private var inSpan = false, alerted = false
+    private var silentProbe = false   // 本零段里试录过、新 tap 也没听到
     private var apps: [PlayingApp] = [], ignoredApps: [PlayingApp] = []
     private let fmt: DateFormatter = {
         let f = DateFormatter()
@@ -781,12 +803,12 @@ final class ZeroGuard {
     func feed(_ t: Tick) {
         guard !t.nonzero else {
             if inSpan { end(wall: t.wall.addingTimeInterval(-1), rel: t.rel - 1, note: "") }
-            zeroRun = 0; inSpan = false; alerted = false
+            zeroRun = 0; inSpan = false; alerted = false; silentProbe = false
             return
         }
         if zeroRun == 0 {
             startWall = t.wall.addingTimeInterval(-1); startRel = t.rel - 1
-            playingSec = 0; cbSec = 0; apps = []; ignoredApps = []
+            playingSec = 0; cbSec = 0; apps = []; ignoredApps = []; silentProbe = false
         }
         zeroRun += 1
         if t.cb { cbSec += 1 }
@@ -799,12 +821,17 @@ final class ZeroGuard {
             inSpan = true
             log("TAP_ZERO_START \(at(startWall, startRel)) cb=\(cbSec > 0 ? "yes" : "no")")
         }
-        if inSpan && !alerted && playingSec >= Self.alertPlayingSec {
+        let need = silentProbe ? Self.alertAfterSilentProbeSec : Self.alertPlayingSec
+        if inSpan && !alerted && playingSec >= need {
             alerted = true
-            log("TAP_ZERO_ALERT \(at(t.wall, t.rel)) playing=\(playingSec)s apps=\(Self.list(apps))\(ignoredPart)")
+            log("TAP_ZERO_ALERT \(at(t.wall, t.rel)) playing=\(playingSec)s apps=\(Self.list(apps))\(ignoredPart)"
+                + (silentProbe ? " probe=silent" : ""))
             alert(apps)
         }
     }
+
+    // 本零段里试录的新 tap 也没听到：报警推迟到 alertAfterSilentProbeSec
+    func probeHeardNothing() { if zeroRun > 0 { silentProbe = true } }
 
     // 进程退出时补记还没结束的零段
     func finish(wall: Date, rel: Double) {
@@ -825,6 +852,73 @@ final class ZeroGuard {
 
     // 日志里的 App 列表：「Google Chrome (com.google.Chrome.helper), afplay」
     static func list(_ apps: [PlayingApp]) -> String { apps.map { $0.display() }.joined(separator: ", ") }
+}
+
+// MARK: - 僵死 tap：常驻试录，听到就换新
+// 11-28 实录：飞书开麦让系统重启了耳机输出的 IO，之后旧 tap 回调照常、数据全零整整 639 秒，
+// 同一时刻新建的 tap 却录得到。不能一见全零就重建——会议 App 不说话时放的本来就是纯零，
+// 而默认输出切换后重建的 tap 反而录不到固定往原设备放音的 App。所以另起一个试录 tap
+// （只量电平、不进录音）挂着：同一秒里试录听到了、旧 tap 还是零，才证明旧 tap 僵死，试录转正。
+// 试录常驻、不是听几秒就拆：会议里一段发言常常不到 8 秒，「隔一阵试一次」会一次次落在冷场里，
+// 11-28 夜里的真机场景测试（8 秒发言和冷场交替）按那种做法丢了 43 秒发言。
+// - 零段里「有回调、有名单外的 App 在放」累计 firstSec 秒，起试录
+// - 试录听满 listenSec 秒还没声：告诉静音报警推迟（多半是冷场），试录接着听
+// - 每 refreshSec 秒把试录换一个新的：防试录自己也碰上同样的事
+// - 连续 idleSec 秒没有名单外的 App 在放：拆掉试录（没东西可听），之后重新累计
+// - 旧 tap 出现非零样本：拆掉试录，从头算
+// 只做判断、不碰设备，test/zero-guard-selftest.sh 用合成的逐秒序列验它。
+final class StaleProbe {
+    static let firstSec = 8
+    static let listenSec = 3
+    static let refreshSec = 30
+    static let idleSec = 10
+    static let retrySec = 15      // 试录建不起来：再累计这么多秒重试
+
+    enum Action: Equatable {
+        case none
+        case start          // 起一个试录 tap
+        case swap           // 试录听到了、旧 tap 还是零：试录转正
+        case silent         // 试录听满 listenSec 秒还没声：报警推迟（试录不拆）
+        case refresh        // 换一个新的试录 tap
+        case idle           // 没有 App 在放了：拆掉试录
+        case mainResumed    // 试录期间旧 tap 自己出了数据：拆掉试录
+    }
+
+    private var evidence = 0          // 本零段里、试录之外「有回调、有声音在放」的秒数
+    private var nextAt = StaleProbe.firstSec
+    private(set) var probing = false
+    private var listened = 0, notPlaying = 0, silentSent = false
+
+    // 每秒一次。mainNonzero：旧 tap 这一秒交出了非零样本；probeHeard：试录 tap 这一秒听到了
+    func tick(cb: Bool, mainNonzero: Bool, playing: Bool, probeHeard: Bool) -> Action {
+        if mainNonzero {
+            let was = probing
+            reset()
+            return was ? .mainResumed : .none
+        }
+        if probing {
+            if probeHeard { reset(); return .swap }
+            listened += 1
+            notPlaying = playing ? 0 : notPlaying + 1
+            if notPlaying >= Self.idleSec { reset(); return .idle }
+            if !silentSent && listened >= Self.listenSec { silentSent = true; return .silent }
+            if listened % Self.refreshSec == 0 { return .refresh }
+            return .none
+        }
+        if cb && playing { evidence += 1 }
+        guard evidence >= nextAt else { return .none }
+        probing = true; listened = 0; notPlaying = 0; silentSent = false
+        return .start
+    }
+
+    // 试录 tap 没建起来：再累计 retrySec 秒重试
+    func probeFailed() { probing = false; nextAt = evidence + Self.retrySec }
+
+    // 非零样本出现、换新、或 tap 另外被重建：从头算
+    func reset() {
+        evidence = 0; nextAt = Self.firstSec
+        probing = false; listened = 0; notPlaying = 0; silentSent = false
+    }
 }
 
 // 除本进程外，是否有进程正在往外放声音。用来区分「系统本来就没声音」
@@ -861,6 +955,18 @@ func otherProcessPlaying() -> Bool {
 
 struct TapError: Error { let message: String; init(_ m: String) { message = m } }
 
+// 试录 tap 的开关和电平（IO 回调与主队列共用）。live=false 时回调只量峰值、不写 ring、
+// 不碰全局电平表和看门狗计数；转正（live=true）后才跟正常 tap 一样往录音里写。
+final class TapGate {
+    var live: Bool
+    private let lock = NSLock()
+    private var peak: Float = 0
+    init(live: Bool) { self.live = live }
+    func note(_ p: Float) { lock.lock(); if p > peak { peak = p }; lock.unlock() }
+    // 取出并清零自上次以来的峰值
+    func takePeak() -> Float { lock.lock(); defer { lock.unlock() }; let p = peak; peak = 0; return p }
+}
+
 @available(macOS 14.4, *)
 final class TapCapture {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
@@ -871,8 +977,26 @@ final class TapCapture {
     // 系统音那一路：本回调写入其 ring，OutputWriter 读出。重建 tap 时沿用同一路。
     private let source: Source
     private var rateListener: AudioObjectPropertyListenerBlock?
+    private var resampler: LinearResampler?
+    // standby = 试录 tap：建好就跑，但只量电平，等 goLive() 转正才写进录音
+    let gate: TapGate
+    // 故障注入只作用于开录时建的第一个 tap（或 MEETAP_TAP_FAULT_ZERO_ALL=1 时全部）
+    private let faulty: Bool
 
-    init(source: Source) { self.source = source }
+    init(source: Source, standby: Bool = false) {
+        self.source = source
+        gate = TapGate(live: !standby)
+        faulty = tapInstanceCount == 0 || faultZeroAllTaps
+        tapInstanceCount += 1
+    }
+
+    // 试录 tap 转正：挂上这一路的 resampler，之后回调写进录音。调用方先拆掉旧 tap，
+    // 免得两个 tap 同时往一个 ring 里写。
+    func goLive() {
+        guard !gate.live, let rs = resampler else { return }
+        source.attach(rs)
+        gate.live = true
+    }
 
     // IO 回调实际交付的采样率（aggregate device 的标称率），重采样以此为准
     private(set) var sampleRate: Float64 = 0
@@ -957,6 +1081,8 @@ final class TapCapture {
         // 闭包外捕获为局部量，避免回调隐式捕获 self、也保证实时线程零分配。
         let ring = source.ring
         let rs = LinearResampler(inRate: sampleRate, outRate: source.outRate)
+        resampler = rs
+        let gate = self.gate, faulty = self.faulty
 
         // 4. IO proc：系统音重采样到输出采样率后写进 ring，不碰 stdout（由 OutputWriter 写出）。
         //    mono tap → 单 buffer Float32。
@@ -973,7 +1099,7 @@ final class TapCapture {
             let fp = data.assumingMemoryBound(to: Float.self)
             let stride = max(1, Int(buf.mNumberChannels))
             let now = DispatchTime.now().uptimeNanoseconds
-            if faultZeroFromNs != 0 && now >= faultZeroFromNs && now < faultZeroUntilNs {
+            if faulty && faultZeroFromNs != 0 && now >= faultZeroFromNs && now < faultZeroUntilNs {
                 fp.update(repeating: 0, count: n)   // 故障注入：数据清零、回调照常
             }
             // 电平表：记录本窗口系统音峰值 + 平方和（RMS 用）
@@ -984,6 +1110,8 @@ final class TapCapture {
                 if a > peak { peak = a }
                 sumsq += Double(v) * Double(v)
             }
+            // 试录 tap：只报峰值给看门狗，不进录音、不动电平表和零段计数
+            guard gate.live else { gate.note(peak); return }
             meterLock.lock()
             if peak > meterPeak { meterPeak = peak }
             meterSumSq += sumsq; meterCount += n
@@ -1000,7 +1128,7 @@ final class TapCapture {
             throw TapError("AudioDeviceCreateIOProcIDWithBlock failed (status \(st))")
         }
         procID = createdPid
-        source.attach(rs)
+        if gate.live { source.attach(rs) }
         rateListener = addRateListener(aggregateID, rs, tag: "TAP", queue: ioQueue)
 
         // 5. 启动采集
@@ -1036,13 +1164,18 @@ final class TapCapture {
 
 // 全局 capture 引用，供信号处理/异常路径统一清理
 var activeCapture: AnyObject? = nil
+// 正在试录的 tap（僵死检测用，平时为 nil）和整场的试录 / 换新次数（退出时记一行）
+var activeProbe: AnyObject? = nil
+var staleProbeCount = 0, staleRefreshCount = 0, staleSwapCount = 0
 
 func cleanupAndExit(_ code: Int32) -> Never {
     if #available(macOS 14.4, *) {
         (activeCapture as? TapCapture)?.cleanup()
+        (activeProbe as? TapCapture)?.cleanup()
     }
     activeMic?.cleanup()
     activeWriter?.logSummary()
+    fputs("TAP_STALE_SUMMARY probes=\(staleProbeCount) refreshes=\(staleRefreshCount) swaps=\(staleSwapCount)\n", stderr)
     let rel = Double(DispatchTime.now().uptimeNanoseconds &- recLaunchNs) / 1e9
     activeZeroGuard?.finish(wall: Date(), rel: rel)
     exit(code)
@@ -1139,6 +1272,84 @@ func notifyZero(_ text: String) {
     try? p.run()
 }
 
+// MARK: - 出事自动留证（--evidence-dir）
+// tap 僵死换新、麦克风断流、静音报警、tap 重建时，把当时所有带音频 IO 的进程和前 3 分钟的系统日志
+// （coreaudiod、本进程、那些进程）写进会话的 .meetap/evidence-<时刻>-<事件>.log。
+// 根因在 coreaudiod 里、按需复现不出来（11-28 七个合成实验都没复现），只能靠下一次现场。
+// 每 60 秒最多一份、每场最多 6 份；log show 在后台跑，不等它、不拖录音。
+var evidenceDir: String? = nil
+var evidenceCount = 0
+var evidenceLastNs: UInt64 = 0
+
+struct AudioProcInfo { let pid: pid_t; let id: String; let input: Bool; let output: Bool }
+
+// 所有进程对象的音频 IO 状态（含本进程）
+@available(macOS 14.4, *)
+func audioProcessSnapshot() -> [AudioProcInfo] {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyProcessObjectList,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    let sysObj = AudioObjectID(kAudioObjectSystemObject)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(sysObj, &addr, 0, nil, &size) == noErr else { return [] }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(sysObj, &addr, 0, nil, &size, &ids) == noErr else { return [] }
+    func u32(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector) -> UInt32 {
+        var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
+                                           mElement: kAudioObjectPropertyElementMain)
+        var v: UInt32 = 0; var sz = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &v) == noErr ? v : 0
+    }
+    return ids.compactMap { id in
+        var a = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyPID, mScope: kAudioObjectPropertyScopeGlobal,
+                                           mElement: kAudioObjectPropertyElementMain)
+        var pid: pid_t = 0; var sz = UInt32(MemoryLayout<pid_t>.size)
+        guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &pid) == noErr else { return nil }
+        a.mSelector = kAudioProcessPropertyBundleID
+        var bid: CFString? = nil; sz = UInt32(MemoryLayout<CFString?>.size)
+        let st = withUnsafeMutablePointer(to: &bid) { AudioObjectGetPropertyData(id, &a, 0, nil, &sz, $0) }
+        let name = (st == noErr ? bid as String? : nil).flatMap { $0.isEmpty ? nil : $0 }
+            ?? executablePath(pid).map { ($0 as NSString).lastPathComponent } ?? "pid:\(pid)"
+        return AudioProcInfo(pid: pid, id: name, input: u32(id, kAudioProcessPropertyIsRunningInput) != 0,
+                             output: u32(id, kAudioProcessPropertyIsRunningOutput) != 0)
+    }
+}
+
+@available(macOS 14.4, *)
+func captureEvidence(_ event: String, _ note: String) {
+    guard let dir = evidenceDir, evidenceCount < 6 else { return }
+    let now = DispatchTime.now().uptimeNanoseconds
+    guard evidenceLastNs == 0 || now - evidenceLastNs > 60_000_000_000 else { return }
+    evidenceLastNs = now
+    evidenceCount += 1
+    let f = DateFormatter(); f.dateFormat = "HHmmss"
+    let path = "\(dir)/evidence-\(f.string(from: Date()))-\(event).log"
+    let procs = audioProcessSnapshot()
+    var head = "event=\(event) at \(Date()) (+\(String(format: "%.0f", Double(now &- recLaunchNs) / 1e9))s): \(note)\n"
+    head += "# audio processes: pid in out id（本进程 pid \(getpid())）\n"
+    for p in procs where p.input || p.output || p.pid == getpid() {
+        head += "\(p.pid) \(p.input ? "in" : "-") \(p.output ? "out" : "-") \(p.id)\n"
+    }
+    head += "# log show --last 3m（coreaudiod、本进程、上面这些进程）\n"
+    guard FileManager.default.createFile(atPath: path, contents: head.data(using: .utf8)),
+          let fh = FileHandle(forWritingAtPath: path) else { return }
+    fh.seekToEndOfFile()
+    let pids = Set([getpid()] + procs.filter { $0.input || $0.output }.map(\.pid))
+    let pred = "(process == \"coreaudiod\" AND NOT eventMessage CONTAINS \"ExclaveRecordingStateHandler\") OR "
+        + pids.sorted().map { "processID == \($0)" }.joined(separator: " OR ")
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+    proc.arguments = ["show", "--style", "compact", "--last", "3m", "--predicate", pred]
+    proc.standardInput = FileHandle.nullDevice
+    proc.standardOutput = fh
+    proc.standardError = fh
+    proc.qualityOfService = .background
+    do { try proc.run(); fputs("EVIDENCE \(event) -> \(path)\n", stderr) } catch {
+        fputs("EVIDENCE \(event) failed (\(error))\n", stderr)
+    }
+}
+
 func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, withMic: Bool,
                  outputRate: Double, zeroAlertText: String?, zeroAlertIgnore: Set<String>,
                  zeroAlertAppFormat: String, zeroAlertAppSep: String) -> Never {
@@ -1162,7 +1373,14 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
             faultZeroUntilNs = faultZeroFromNs + UInt64(f * 1e9)
             forPart = String(format: " for %.0fs", f)
         }
-        fputs(String(format: "FAULT_INJECT tap data zeroed from +%.0fs%@\n", a, forPart), stderr)
+        faultZeroAllTaps = env["MEETAP_TAP_FAULT_ZERO_ALL"] == "1"
+        fputs(String(format: "FAULT_INJECT tap data zeroed from +%.0fs%@ (%@)\n", a, forPart,
+                     faultZeroAllTaps ? "all taps" : "first tap only"), stderr)
+    }
+
+    if let m = env["MEETAP_MIC_FAULT_STALL_AFTER"].flatMap(Double.init), m > 0 {
+        faultMicStallFromNs = launchNs + UInt64(m * 1e9)
+        fputs(String(format: "FAULT_INJECT mic stalls from +%.0fs (first mic only)\n", m), stderr)
     }
 
     // 装配：tap、麦克风各一路（Source），各自重采样到 outputRate 写进自己的 ring；
@@ -1216,10 +1434,21 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
     fputs("CHANNELS=1\n", stderr)
     fputs("FORMAT=f32le\n", stderr)
 
+    // 僵死检测的试录 tap（见 StaleProbe）
+    let staleProbe = StaleProbe()
+    let staleFmt = DateFormatter()
+    staleFmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    func dropProbe() {
+        (activeProbe as? TapCapture)?.cleanup()
+        activeProbe = nil
+    }
+
     // 重建 tap（看门狗用），沿用同一路 sysSource
     var tapStartNs = DispatchTime.now().uptimeNanoseconds
     func rebuildTap(_ why: String) {
         fputs("TAP_REBUILD (\(why))\n", stderr)
+        captureEvidence("tap-rebuild", why)
+        dropProbe(); staleProbe.reset()
         (activeCapture as? TapCapture)?.cleanup()
         let c = TapCapture(source: sysSource)
         activeCapture = c
@@ -1259,11 +1488,13 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
     var backoffNs: UInt64 = 3_000_000_000
     var restarts = 0
     var tapFirstLogged = false, micFirstLogged = false, micNoDataWarned = false, micStalled = false
+    var micRestartAtNs: UInt64 = 0, micBackoffNs: UInt64 = 3_000_000_000, micRestarts = 0
     let zeroGuard = ZeroGuard(log: { fputs($0 + "\n", stderr) },
                               alert: { apps in
                                   if let t = zeroAlertText, !t.isEmpty {
                                       notifyZero(zeroAlertMessage(t, apps, format: zeroAlertAppFormat, sep: zeroAlertAppSep))
                                   }
+                                  captureEvidence("tap-zero-alert", "apps=\(ZeroGuard.list(apps))")
                               })
     activeZeroGuard = zeroGuard
     let wd = DispatchSource.makeTimerSource(queue: .main)
@@ -1286,15 +1517,29 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
             micNoDataWarned = true
             fputs("WARNING: MIC_NO_DATA mic opened but delivered nothing for 5s\n", stderr)
         }
-        // 麦克风出过数据后断流（实测蓝牙耳机通话模式下偶发）：断流/恢复各记一行
-        if activeMic != nil && micFirst > 0 {
+        // 麦克风出过数据后断流：断流/恢复各记一行，断流期间在进程内重开麦克风。
+        // 实测蓝牙耳机通话模式下偶发；11-29 飞书会议进程一起来，系统暂停又恢复了本进程的麦克风 IO，
+        // 传输线程却没再跑起来，麦克风断了 7 分 15 秒（会议 App 下一次动它才恢复）。
+        if let ms = micSource, micFirst > 0 {
             let gapMs = (now - micLast) / 1_000_000
             if !micStalled && gapMs > 2000 {
                 micStalled = true
+                micRestartAtNs = now
+                micBackoffNs = 3_000_000_000
                 fputs("WARNING: MIC_STALLED no mic data for \(gapMs) ms (at \((now - launchNs) / 1_000_000) ms)\n", stderr)
+                captureEvidence("mic-stall", "no mic data for \(gapMs) ms")
             } else if micStalled && gapMs < 1000 {
                 micStalled = false
                 fputs("MIC_RESUMED at \((now - launchNs) / 1_000_000) ms\n", stderr)
+            }
+            if micStalled && now >= micRestartAtNs {
+                micRestarts += 1
+                fputs("MIC_RESTART \(micRestarts) (stalled \(gapMs) ms)\n", stderr)
+                activeMic?.cleanup()
+                activeMic = nil
+                startMic(ms)
+                micRestartAtNs = now + micBackoffNs
+                micBackoffNs = min(micBackoffNs * 2, 30_000_000_000)
             }
         }
         // 零段记账 / 静音报警：整场每秒都查（不能照抄下面「出过数据就不管」的条件）
@@ -1304,10 +1549,67 @@ func runTapStart(duration: Double?, levelFile: String?, micLevelFile: String?, w
         meterLock.unlock()
         let nonzero = secPeak > 0
         let procs = nonzero ? [] : playingProcesses()
+        let playing = procs.filter { !zeroAlertIgnore.contains($0.id) }
+        let rel = Double(now - launchNs) / 1e9
         zeroGuard.feed(ZeroGuard.Tick(cb: secCallbacks > 0, nonzero: nonzero,
-                                      playing: procs.filter { !zeroAlertIgnore.contains($0.id) },
+                                      playing: playing,
                                       ignored: procs.filter { zeroAlertIgnore.contains($0.id) },
-                                      wall: Date(), rel: Double(now - launchNs) / 1e9))
+                                      wall: Date(), rel: rel))
+
+        // 僵死 tap：回调照常、数据全零、有 App 在放 → 试录验证，听到了就换新（见 StaleProbe）
+        let probe = activeProbe as? TapCapture
+        let probePeak = probe?.gate.takePeak() ?? 0
+        let at = String(format: "at %@ (+%.0fs)", staleFmt.string(from: Date()), rel)
+        let action = staleProbe.tick(cb: secCallbacks > 0, mainNonzero: nonzero,
+                                     playing: !playing.isEmpty, probeHeard: probePeak > 0)
+        switch action {
+        case .none:
+            break
+        case .start, .refresh:
+            let refresh = action == .refresh
+            dropProbe()
+            let p = TapCapture(source: sysSource, standby: true)
+            do {
+                try p.start()
+                activeProbe = p
+                if refresh {
+                    staleRefreshCount += 1
+                } else {
+                    staleProbeCount += 1
+                    fputs("TAP_STALE_PROBE \(at) apps=\(ZeroGuard.list(playing))\n", stderr)
+                }
+            } catch {
+                p.cleanup()
+                staleProbe.probeFailed()
+                fputs("TAP_STALE_PROBE \(at) failed (\(error))\n", stderr)
+            }
+        case .swap:
+            guard let p = probe else { staleProbe.reset(); break }
+            // 先拆旧的再转正，不让两个 tap 同时写一个 ring
+            (activeCapture as? TapCapture)?.cleanup()
+            p.goLive()
+            activeCapture = p
+            activeProbe = nil
+            staleSwapCount += 1
+            tapStartNs = now
+            backoffNs = 3_000_000_000
+            fputs(String(format: "TAP_STALE_SWAP %@ probe heard peak=%.3f while tap was zero, switched to the new tap\n",
+                         at, probePeak), stderr)
+            if p.sampleRate != outputRate {
+                fputs("RESAMPLE tap \(Int(p.sampleRate)) -> \(Int(outputRate))\n", stderr)
+            }
+            captureEvidence("tap-stale", "probe heard peak=\(probePeak) while the old tap was zero")
+        case .silent:
+            // 试录不拆，接着听；只告诉静音报警推迟
+            zeroGuard.probeHeardNothing()
+            fputs("TAP_STALE_PROBE_SILENT \(at) probe heard nothing either (keeps listening)\n", stderr)
+        case .idle:
+            dropProbe()
+            fputs("TAP_STALE_PROBE_IDLE \(at) nothing playing, probe dropped\n", stderr)
+        case .mainResumed:
+            dropProbe()
+            fputs("TAP_STALE_PROBE_CANCEL \(at) tap resumed on its own\n", stderr)
+        }
 
         if last > tapStartNs { backoffNs = 3_000_000_000; return }
         guard now - tapStartNs > backoffNs, otherProcessPlaying() else { return }
@@ -1691,11 +1993,166 @@ func runSelftestZeroGuard() -> Never {
         check(PlayingApp(id: "afplay", name: nil).display() == "afplay"
               && PlayingApp(id: "x", name: "x").display() == "x", "没有显示名、或显示名和 id 一样时只写 id")
     }
+    do {  // 试录也静音（冷场）→ 报警推迟到零段第 180 秒，报警行带 probe=silent
+        var lines: [String] = [], alerts: [Int] = []
+        var sec = 0
+        let g = ZeroGuard(log: { lines.append($0) }, alert: { _ in alerts.append(sec) })
+        for s in 1...200 {
+            sec = s
+            g.feed(ZeroGuard.Tick(cb: true, nonzero: false, playing: [teams],
+                                  wall: t0.addingTimeInterval(Double(s)), rel: Double(s)))
+            if s == 11 { g.probeHeardNothing() }
+        }
+        check(alerts == [180] && lines.contains { $0.hasPrefix("TAP_ZERO_ALERT") && $0.hasSuffix("probe=silent") },
+              "试录也静音：第 20 秒不报、推迟到第 180 秒报，报警行带 probe=silent（实际 \(alerts)）")
+    }
+    do {  // 推迟只管当前这一段：恢复后的下一段没试录过，照常第 20 秒报
+        var alerts: [Int] = []
+        var sec = 0
+        let g = ZeroGuard(log: { _ in }, alert: { _ in alerts.append(sec) })
+        for s in 1...60 {
+            sec = s
+            g.feed(ZeroGuard.Tick(cb: true, nonzero: s == 30, playing: s == 30 ? [] : [teams],
+                                  wall: t0.addingTimeInterval(Double(s)), rel: Double(s)))
+            if s == 11 { g.probeHeardNothing() }
+        }
+        check(alerts == [50], "试录静音的推迟不带到下一段：下一段第 20 秒照常报（实际 \(alerts)）")
+    }
     do {  // 到停止录音时还在交零 → 退出时补记结束行
         let r = run(Array(repeating: broken, count: 25), finishAt: 26)
         check(r.lines.last?.hasPrefix("TAP_ZERO_END at 2026-11-18 12:01:33 (+26s) dur=26s") == true
               && r.lines.last?.hasSuffix("(still zero at exit)") == true,
               "停止时还没恢复：退出时补记结束行：\(r.lines.last ?? "")")
+    }
+    print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
+    exit(failures == 0 ? 0 : 1)
+}
+
+// 僵死 tap 试录判断自检（test/zero-guard-selftest.sh 调用，不碰音频设备）。
+// 用合成的逐秒序列驱动 StaleProbe（必要时连同 ZeroGuard），核对什么时候试录、换新、拆掉。
+func runSelftestStaleProbe() -> Never {
+    var failures = 0
+    func check(_ ok: Bool, _ msg: String) {
+        print((ok ? "PASS " : "FAIL ") + msg)
+        if !ok { failures += 1 }
+    }
+    // seq：每秒 (cb, mainNonzero, playing, probeHeard)；返回每种动作发生在第几秒
+    func run(_ seq: [(Bool, Bool, Bool, Bool)], failStart: Bool = false) -> [StaleProbe.Action: [Int]] {
+        let p = StaleProbe()
+        var out: [StaleProbe.Action: [Int]] = [:]
+        for (i, s) in seq.enumerated() {
+            let a = p.tick(cb: s.0, mainNonzero: s.1, playing: s.2, probeHeard: s.3)
+            if a == .start && failStart { p.probeFailed() }
+            if a != .none { out[a, default: []].append(i + 1) }
+        }
+        return out
+    }
+    let sound = (true, true, true, false)        // tap 正常
+    let stale = (true, false, true, true)        // 旧 tap 回调照常、数据全零；试录听得到
+    let silence = (true, false, true, false)     // 有 App 开着输出流但真没出声：两边都是零
+    let notPlaying = (true, false, false, false) // 没有名单外的 App 在放
+    let noCb = (false, false, true, true)        // 回调都没了（归看门狗重建管）
+
+    do {  // 11-28：正常 10 秒后旧 tap 僵死、一直有人说话 → 零 8 秒起试录、下一秒换新
+        let r = run(Array(repeating: sound, count: 10) + Array(repeating: stale, count: 9)
+                    + Array(repeating: sound, count: 10))   // 换新后新 tap 有声
+        check(r[.start] == [18] && r[.swap] == [19] && r[.silent] == nil,
+              "旧 tap 僵死：零 8 秒起试录、试录一听到就换新（实际 \(r)）")
+    }
+    do {  // 真没人说话：试录挂着不拆，3 秒没声告诉报警推迟，每 30 秒换一个新的试录
+        let r = run(Array(repeating: silence, count: 100))
+        check(r[.start] == [8] && r[.silent] == [11] && r[.refresh] == [38, 68, 98] && r[.swap] == nil,
+              "真静音不换 tap：试录常驻，第 3 秒报静音、每 30 秒换新试录（实际 \(r)）")
+    }
+    do {  // 冷场里僵死、冷场后才有人说话：试录一直挂着，一出声就换新（旧做法会一次次错过）
+        let r = run(Array(repeating: silence, count: 30) + Array(repeating: stale, count: 5))
+        check(r[.start] == [8] && r[.swap] == [31], "冷场后第一秒有声就换新（实际 \(r)）")
+    }
+    do {  // 中间出现非零样本 → 拆掉试录、从头按 8 秒算
+        let r = run(Array(repeating: silence, count: 30) + [sound] + Array(repeating: silence, count: 10))
+        check(r[.start] == [8, 39] && r[.mainResumed] == [31], "旧 tap 自己出声：拆掉试录，再零 8 秒才重新试录（实际 \(r)）")
+    }
+    do {  // 短零段（会议里说话间隙）不试录
+        var seq: [(Bool, Bool, Bool, Bool)] = []
+        for _ in 0..<10 { seq += Array(repeating: silence, count: 7) + [sound] }
+        let r = run(seq)
+        check(r.isEmpty, "每段零不足 8 秒：一次都不试录（实际 \(r)）")
+    }
+    do {  // 没有名单外的 App 在放（开会前提前开录、只有 WorkSpaces 开着）→ 不试录
+        let r = run(Array(repeating: notPlaying, count: 120))
+        check(r.isEmpty, "没有名单外的 App 在放：不试录（实际 \(r)）")
+    }
+    do {  // 连回调都没有：那是看门狗重建的事，这里不试录
+        let r = run(Array(repeating: noCb, count: 60))
+        check(r.isEmpty, "tap 没回调：不试录，交给看门狗重建（实际 \(r)）")
+    }
+    do {  // 试录期间旧 tap 自己出了数据 → 拆掉试录，不换
+        let r = run(Array(repeating: silence, count: 8) + [sound, sound])
+        check(r[.start] == [8] && r[.mainResumed] == [9] && r[.swap] == nil,
+              "试录期间旧 tap 恢复：拆掉试录、不换（实际 \(r)）")
+    }
+    do {  // 同一秒里旧 tap 和试录都有声 → 旧 tap 没坏，不换
+        let r = run(Array(repeating: silence, count: 8) + [(true, true, true, true)])
+        check(r[.mainResumed] == [9] && r[.swap] == nil, "两边同一秒都有声：不换（实际 \(r)）")
+    }
+    do {  // 试录 tap 建不起来 → 再累计 15 秒重试
+        let r = run(Array(repeating: stale, count: 60), failStart: true)
+        check(r[.start] == [8, 23, 38, 53], "试录建不起来：每 15 秒重试（实际 \(r[.start] ?? [])）")
+    }
+    do {  // 试录期间 App 都不放了（会开完了）→ 连续 10 秒拆掉试录
+        let r = run(Array(repeating: silence, count: 8) + Array(repeating: notPlaying, count: 12))
+        check(r[.start] == [8] && r[.idle] == [18], "试录期间连续 10 秒没 App 在放：拆掉试录（实际 \(r)）")
+    }
+    do {  // 换新后新 tap 也是零（刚好没人说话了）→ 再零 8 秒起新的试录
+        let r = run(Array(repeating: stale, count: 9) + Array(repeating: silence, count: 20))
+        check(r[.swap] == [9] && r[.start] == [8, 17] && r[.silent] == [20], "换新后仍是零：再零 8 秒起新试录（实际 \(r)）")
+    }
+
+    // 连同 ZeroGuard 整段推演。voice(t)：这一秒有没有人说话；旧 tap 从 dieAt 秒起僵死；
+    // newWorks：新建的 tap 好不好（false =「换了也没用」，MEETAP_TAP_FAULT_ZERO_ALL）。
+    // 返回换新时刻、报警时刻、丢掉的有声秒数
+    func world(newWorks: Bool, seconds: Int, dieAt: Int, voice: (Int) -> Bool) -> (swaps: [Int], alerts: [Int], lost: Int) {
+        let p = StaleProbe()
+        var alerts: [Int] = [], swaps: [Int] = []
+        var sec = 0
+        let g = ZeroGuard(log: { _ in }, alert: { _ in alerts.append(sec) })
+        let feishu = PlayingApp(id: "com.electron.lark.iron", name: "Feishu")
+        var tapWorks = true, lost = 0
+        for s in 1...seconds {
+            sec = s
+            if s == dieAt { tapWorks = false }
+            let v = voice(s)
+            let main = tapWorks && v
+            if v && !main { lost += 1 }
+            g.feed(ZeroGuard.Tick(cb: true, nonzero: main, playing: main ? [] : [feishu],
+                                  wall: Date(timeIntervalSince1970: Double(s)), rel: Double(s)))
+            switch p.tick(cb: true, mainNonzero: main, playing: true, probeHeard: newWorks && v) {
+            case .swap: swaps.append(s); tapWorks = true
+            case .silent: g.probeHeardNothing()
+            default: break
+            }
+        }
+        return (swaps, alerts, lost)
+    }
+    do {
+        let r = world(newWorks: true, seconds: 600, dieAt: 23, voice: { _ in true })
+        check(r.swaps == [31] && r.alerts.isEmpty && r.lost == 9,
+              "11-28 重演（一直有人说话）：第 31 秒换新，只丢 9 秒、不弹报警（实际 swaps=\(r.swaps) alerts=\(r.alerts) lost=\(r.lost)s）")
+        let b = world(newWorks: false, seconds: 600, dieAt: 23, voice: { _ in true })
+        check(b.swaps.isEmpty && b.alerts == [202],
+              "换了也没用（新 tap 也交零）：不换，试录静音后推迟到零段第 180 秒报警（实际 swaps=\(b.swaps) alerts=\(b.alerts)）")
+    }
+    do {  // 真机场景测试那段「会议」：8 秒发言和冷场（3/6/10/25/45/70/130 秒）交替
+        var segs: [(Int, Int)] = [], t = 0
+        for g in [3, 6, 10, 25, 45, 70, 130] { segs.append((t, t + 8)); t += 8 + g }
+        segs.append((t, t + 8))
+        let voice: (Int) -> Bool = { s in segs.contains { s > $0.0 && s <= $0.1 } }
+        let mid = world(newWorks: true, seconds: 360, dieAt: 30, voice: voice)   // 第 3 段发言说到一半僵死
+        check(mid.swaps == [44] && mid.lost == 5 && mid.alerts.isEmpty,
+              "发言中途僵死：下一段一开口就换新，只丢 5 秒（实际 swaps=\(mid.swaps) lost=\(mid.lost)s alerts=\(mid.alerts)）")
+        let gap = world(newWorks: true, seconds: 360, dieAt: 139, voice: voice)  // 70 秒冷场刚开始时僵死
+        check(gap.swaps == [208] && gap.lost == 1 && gap.alerts.isEmpty,
+              "冷场开头僵死：冷场后第一秒就换新，只丢 1 秒（实际 swaps=\(gap.swaps) lost=\(gap.lost)s alerts=\(gap.alerts)）")
     }
     print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
     exit(failures == 0 ? 0 : 1)
@@ -1724,12 +2181,17 @@ guard let cmd = args.first else {
                                 bundle ID 或可执行文件名），日志里照样记成 ignored=
                                 --zero-alert-app-format / --zero-alert-app-sep: 通知里每个 App
                                 的写法（{name} 显示名、{id} bundle ID 或程序名）和分隔符
+                                --evidence-dir: 出事（tap 僵死换新、麦克风断流、静音报警、tap 重建）时
+                                把音频进程和前 3 分钟系统日志存进这个目录
       selftest-resample         重采样自检
       selftest-zero-guard       零段记账 / 静音报警判断逻辑自检
+      selftest-stale-probe      僵死 tap 试录换新判断逻辑自检
 
     环境变量（只用于验证）：
-      MEETAP_TAP_FAULT_ZERO_AFTER=N  从开录第 N 秒起把 tap 交来的数据清零（回调照常）
+      MEETAP_TAP_FAULT_ZERO_AFTER=N  从开录第 N 秒起把开录时建的第一个 tap 交来的数据清零（回调照常）
       MEETAP_TAP_FAULT_ZERO_FOR=M    配合上一条：只清零 M 秒
+      MEETAP_TAP_FAULT_ZERO_ALL=1    配合上一条：之后新建的 tap（试录、重建）也一律清零
+      MEETAP_MIC_FAULT_STALL_AFTER=N 从开录第 N 秒起第一个麦克风实例不再交数据（断流）
 
     """, stderr)
     exit(1)
@@ -1782,8 +2244,11 @@ case "tap-start":
         } else if args[i] == "--zero-alert-app-sep", i + 1 < args.count {
             zeroAlertAppSep = args[i + 1]
             i += 2
+        } else if args[i] == "--evidence-dir", i + 1 < args.count {
+            evidenceDir = args[i + 1]
+            i += 2
         } else {
-            fputs("Usage: tap-start [--output-rate HZ] [--duration N] [--with-mic] [--level-file PATH] [--mic-level-file PATH] [--zero-alert-text TEXT] [--zero-alert-ignore LIST] [--zero-alert-app-format F] [--zero-alert-app-sep S]\n", stderr)
+            fputs("Usage: tap-start [--output-rate HZ] [--duration N] [--with-mic] [--level-file PATH] [--mic-level-file PATH] [--zero-alert-text TEXT] [--zero-alert-ignore LIST] [--zero-alert-app-format F] [--zero-alert-app-sep S] [--evidence-dir DIR]\n", stderr)
             exit(1)
         }
     }
@@ -1794,6 +2259,8 @@ case "selftest-resample":
     runSelftestResample()
 case "selftest-zero-guard":
     runSelftestZeroGuard()
+case "selftest-stale-probe":
+    runSelftestStaleProbe()
 default:
     fputs("Unknown command: \(cmd)\n", stderr)
     exit(1)

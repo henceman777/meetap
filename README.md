@@ -131,7 +131,7 @@ meetap setup               # 升级后先跑一次；在几个终端里开录，
 - **BlackHole 可以卸载**：`brew uninstall --cask blackhole-2ch`。卸不卸由你定——别的软件还在用的话就留着。卸载后驱动文件就删了，但设备列表里可能还挂着 `BlackHole 2ch`，要重启电脑（或 `sudo killall coreaudiod`）才会消失；在那之前别把它选成输出设备，`meetap setup` 也会这样提示。
 - **配置里的 `audio_capture = blackhole` 可以删掉**：2.0 起这一项不起作用，录音照样走 Process Tap，`start`、`setup` 会提示一句。
 - `meetap setup-zoom`、`setup-teams`、`setup-wemeet` 只会提示"2.0 起不需要配置会议 App 的扬声器"。
-- 授权没生效时没有别的录音方式可以退，会录成静音。所以 2.0 加了**静音报警**：录音期间只要有 App 在放声音、录到的却全是零，30 秒内弹通知（见[故障排查](#troubleshooting)）。
+- 授权没生效时没有别的录音方式可以退，会录成静音。所以 2.0 加了**静音报警**：录音期间只要有 App 在放声音、录到的却全是零，30 秒内弹通知；另起的试录 tap 也听不到声音时（多半是会上冷场），推迟到 3 分钟（见[故障排查](#troubleshooting)）。
 - **会话文件夹变了**：诊断文件、标签挪进隐藏的 `.meetap/`，`log/` 里是 `transcript.txt`、`meetap.log` 和 Transcribe 原始结果 `transcribe-raw.json`。老会话照样读得到；想整理成新样子，跑 [`meetap tidy`](#s-tidy)。
 - **2.0.0 转录完会删掉 `transcribe-raw.json`，2.0.1 起不再删**：逐词时间和置信度只在这个文件里。用 2.0.0 录的会想找回来，见[会话文件夹里有什么](#files)。
 - **日历是新功能**：想用的话在 `setup` 第 3 步授权，见[用上日历](#s-calendar)。
@@ -634,7 +634,8 @@ meetap tidy --yes  # 看过清单、确认后执行
 |---|---|---|
 | 第一次 `start` 提示没有系统音频权限，或者录音全是静音 | 终端 App 没有"系统录音"授权 | 在这个终端里跑 `meetap setup`；或者在 系统设置 › 隐私与安全性 › 屏幕与系统录音 里把终端 App 加进"仅系统录音"，再重开终端 |
 | 录出 0 字节的音频，或者转录报 `input file empty`（短会议偶发） | macOS Process Tap 的回调偶尔不启动，ffmpeg 收不到数据。终端底部的波形读的是麦克风，这时照样会跳，不代表在正常录 | 录音中 audio-tap 会自己盯着：有声音在放、tap 却一直没数据，就在进程内重建 tap，录音不中断。`start` 时起不来会自动重试 3 次；还不行就按提示跑 `meetap setup` 查授权，或者重新 `start`。细节见 [docs/tap-静默空录排障.md](docs/tap-静默空录排障.md) |
-| 收到"录音可能漏了"通知 | 有 App 在放声音、录到的却全是零：授权失效，或者系统录音中途出了故障；也可能那个 App 只是开着音频输出、其实没出声 | 看通知里写的是哪个 App。它当时其实没出声（比如 Amazon WorkSpaces 客户端一直开着输出），就把通知里**括号里那一串**（bundle ID，比如 `com.google.Chrome.helper`；命令行程序没有括号，写程序名）加进配置 `zero_alert_ignore`，逗号分隔。确实在开会，就跑 `meetap setup` 查授权，必要时 `meetap stop` 后重新开录。变零、恢复的时间记在 `.meetap/audio-tap.log`（`TAP_ZERO_START` / `TAP_ZERO_END`；名单里的 App 记作 `ignored=`） |
+| 纪要里只有对方、没有自己说的话（麦克风断流） | 飞书会议进程起停时，系统会暂停、恢复 meetap 的麦克风，偶尔恢复不过来 | audio-tap 发现麦克风断流超过 2 秒就自己重开（`.meetap/audio-tap.log` 里 `MIC_STALLED` → `MIC_RESTART` → `MIC_RESUMED`），同时在 `.meetap/` 留一份 `evidence-*-mic-stall.log`。终端底部的波形读的是麦克风，断流时会变成一条平线 |
+| 收到"录音可能漏了"通知 | 有 App 在放声音、录到的却全是零：授权失效，或者系统录音中途出了故障；也可能那个 App 只是开着音频输出、其实没出声 | 看通知里写的是哪个 App。它当时其实没出声（比如 Amazon WorkSpaces 客户端一直开着输出），就把通知里**括号里那一串**（bundle ID，比如 `com.google.Chrome.helper`；命令行程序没有括号，写程序名）加进配置 `zero_alert_ignore`，逗号分隔。确实在开会，就跑 `meetap setup` 查授权，必要时 `meetap stop` 后重新开录。变零、恢复的时间记在 `.meetap/audio-tap.log`（`TAP_ZERO_START` / `TAP_ZERO_END`；名单里的 App 记作 `ignored=`）。tap 中途僵死（回调照常、数据全零，实测在飞书换输出单元那一刻）audio-tap 会用常驻的试录 tap 换新，一有声音就恢复、不弹通知，日志里记 `TAP_STALE_SWAP`，`.meetap/` 里还会留一份 `evidence-*-tap-stale.log` 现场（音频进程清单和前 3 分钟系统日志），方便事后查根因；换了还不行才会弹这个通知。飞书这类会议 App 没人说话时放的就是纯零，试录也听不到声音时报警推迟到零段第 3 分钟（报警行带 `probe=silent`），一般的冷场不会再误报 |
 | 转录失败：`AWS credentials not configured` | 没配 AWS 凭证 | 跑 `aws configure`，或者检查 `AWS_PROFILE` |
 | 弹通知"AWS 凭证可能过期了"，日志里"凭证取不到或者已经过期" | 凭证过期了，或者刷新时网断了一下 | 刷新凭证就行，meetap 自己接着跑，不用 `again`；每一步最多等 15 分钟。放弃了（第二次通知），就在凭证恢复以后跑通知里写的 `meetap again <会话>`，AWS 上已经转完的结果会直接拿来用 |
 | 转录或写纪要报 `AccessDenied` / `ValidationException` | 账号没开通模型，或者 IAM 权限不够 | 在 Bedrock 控制台的 Model access 里开通模型；IAM 要有 `bedrock:InvokeModelWithResponseStream`，默认模型是跨区域推理配置文件，推理配置文件、本区域的基础模型、不分区域的基础模型三段都要有，见 [docs/iam.md](docs/iam.md) |
